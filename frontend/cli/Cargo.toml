@@ -17,6 +17,7 @@ guided = ["tessera-command/guided"]
 cuda = ["tessera-command/cuda"]
 rocm = ["tessera-command/rocm"]
 intel = ["tessera-command/intel"]
+script = ["tessera-command/script"]
 
 [dependencies]
 tessera-command = { workspace = true, default-features = false }

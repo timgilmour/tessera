@@ -14,6 +14,8 @@ guided = ["tessera-serve/guided"]
 cuda = ["tessera-serve/cuda"]
 rocm = ["tessera-serve/rocm"]
 intel = ["tessera-serve/intel"]
+# Step scripts through QuickJS. It builds C. Off by default.
+script = ["tessera-serve/script"]
 
 [dependencies]
 include_dir = "0.7"

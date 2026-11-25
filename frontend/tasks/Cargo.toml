@@ -13,6 +13,8 @@ rocm = ["tessera-engine/rocm"]
 intel = ["tessera-engine/intel"]
 # Answers held to a JSON format, through llguidance.
 guided = ["dep:tessera-grammar", "tessera-grammar/llguidance"]
+# Step scripts for the flow loop, through QuickJS. It builds C.
+script = ["tessera-script/quickjs"]
 
 [dependencies]
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
@@ -22,6 +24,7 @@ tessera-tokenize = { workspace = true }
 tessera-chat = { workspace = true }
 tessera-engine = { workspace = true }
 tessera-grammar = { workspace = true, optional = true }
+tessera-script = { workspace = true }
 tessera-task-derive = { workspace = true }
 serde_json = { version = "1", features = ["preserve_order"] }
 
