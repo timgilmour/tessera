@@ -199,7 +199,7 @@ impl Scripted {
     }
 
     /// A loaded script. It must export `step`.
-    pub fn new(script: tessera_script::Script) -> Result<Self, String> {
+    pub fn new(mut script: tessera_script::Script) -> Result<Self, String> {
         match script.has("step") {
             true => Ok(Self(script)),
             false => Err("exports no function `step`".into()),

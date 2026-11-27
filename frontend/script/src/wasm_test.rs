@@ -1,0 +1,57 @@
+use crate::{Error, Guest, Limits, Script};
+use serde_json::json;
+
+/// The guest build, when this host keeps one.
+fn load(source: &str, limits: Limits) -> Option<Script> {
+    let Some(dir) = tessera_testkit::reference("qjs-guest") else {
+        eprintln!("no qjs-guest here; skipped");
+        return None;
+    };
+    let guest = Guest::new(&std::fs::read(dir.join("guest.wasm")).unwrap()).unwrap();
+    Some(Script::in_guest(&guest, "test.js", source, limits).unwrap())
+}
+
+#[test]
+fn guest_edits_and_throws() {
+    let source = "let n = 0;
+export function step(s) { n += 1; s.x[0] *= 2; if (s.at > 1) throw new Error('no ' + s.at); return { n } }";
+    let Some(mut s) = load(source, Limits::default()) else {
+        return;
+    };
+    let mut x = [1.5f32];
+    let got = s
+        .call("step", &json!({ "at": 1 }), &mut [("x", &mut x)])
+        .unwrap();
+    assert_eq!((got, x), (json!({ "n": 1 }), [3.0]));
+    let got = s.call("step", &json!({ "at": 2 }), &mut [("x", &mut x)]);
+    assert!(
+        matches!(&got, Err(Error::Thrown(_, m)) if m.contains("no 2")),
+        "{got:?}"
+    );
+    s.reset().unwrap();
+    let got = s
+        .call("step", &json!({ "at": 0 }), &mut [("x", &mut x)])
+        .unwrap();
+    assert_eq!(got, json!({ "n": 1 }));
+}
+
+#[test]
+fn guest_limits() {
+    let limits = Limits {
+        fuel: 1 << 24,
+        memory: 64 << 20,
+        ..Limits::default()
+    };
+    let source = "const keep = [];
+export function spin(s) { for (;;) {} }
+export function hog(s) { for (;;) keep.push(new Float64Array(1 << 16)) }
+export function ok(s) { return 7 }";
+    let Some(mut s) = load(source, limits) else {
+        return;
+    };
+    let got = s.call("spin", &json!({}), &mut []);
+    assert!(matches!(got, Err(Error::Fuel(..))), "{got:?}");
+    let got = s.call("hog", &json!({}), &mut []);
+    assert!(matches!(got, Err(Error::Memory(..))), "{got:?}");
+    assert_eq!(s.call("ok", &json!({}), &mut []).unwrap(), json!(7));
+}

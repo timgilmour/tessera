@@ -10,8 +10,14 @@ description = "Operator scripts called with plain data and float arrays"
 default = []
 # The QuickJS engine, through rquickjs. It builds C. Off by default.
 quickjs = ["dep:rquickjs"]
+# QuickJS compiled to wasm, run in wasmi. Pure Rust on the host.
+wasm = ["dep:wasmi"]
 
 [dependencies]
 rquickjs = { version = "0.14", optional = true }
 serde_json = "1"
+wasmi = { version = "0.51", optional = true }
 thiserror = "2"
+
+[dev-dependencies]
+tessera-testkit = { workspace = true }

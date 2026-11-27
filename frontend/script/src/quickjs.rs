@@ -44,6 +44,7 @@ pub(crate) struct Quick {
     context: Context,
     exports: Persistent<Object<'static>>,
     guard: Guard,
+    source: String,
     /// Keeps the runtime alive for the context.
     _runtime: Runtime,
 }
@@ -76,6 +77,7 @@ impl Quick {
             context,
             exports,
             guard,
+            source: source.into(),
             _runtime: runtime,
         })
     }
@@ -108,7 +110,12 @@ fn take_back(
 }
 
 impl Engine for Quick {
-    fn has(&self, function: &str) -> bool {
+    fn reset(&mut self) -> Result<(), Error> {
+        *self = Self::load(&self.guard.name, &self.source, self.guard.limits)?;
+        Ok(())
+    }
+
+    fn has(&mut self, function: &str) -> bool {
         let exports = self.exports.clone();
         self.context.with(|ctx| {
             let exports = exports.restore(&ctx).ok();
@@ -122,10 +129,10 @@ impl Engine for Quick {
         context: &str,
         arrays: &mut [Array],
     ) -> Result<serde_json::Value, Error> {
-        let name = &self.guard.name;
         if !self.has(function) {
-            return Err(Error::Missing(name.clone(), function.into()));
+            return Err(Error::Missing(self.guard.name.clone(), function.into()));
         }
+        let name = &self.guard.name;
         let exports = self.exports.clone();
         let out = self.guard.run(&self.context, |ctx| {
             let f: Function = exports.restore(ctx)?.get(function)?;

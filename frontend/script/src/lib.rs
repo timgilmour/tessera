@@ -2,6 +2,13 @@
 
 #[cfg(feature = "quickjs")]
 mod quickjs;
+#[cfg(feature = "wasm")]
+mod wasm;
+#[cfg(all(test, feature = "wasm"))]
+mod wasm_test;
+
+#[cfg(feature = "wasm")]
+pub use wasm::Guest;
 #[cfg(all(test, feature = "quickjs"))]
 mod quickjs_test;
 
@@ -20,6 +27,8 @@ pub enum Error {
     Thrown(String, String),
     #[error("{0}: ran past the {1:?} limit")]
     Time(String, Duration),
+    #[error("{0}: used all of its {1} fuel")]
+    Fuel(String, u64),
     #[error("{0}: used more than {1} bytes")]
     Memory(String, usize),
     #[error("{0}: exports no function `{1}`")]
@@ -34,6 +43,8 @@ pub struct Limits {
     pub time: Duration,
     /// Bytes for the whole runtime, copied arrays included.
     pub memory: usize,
+    /// Fuel per call, for the wasm guest.
+    pub fuel: u64,
 }
 
 impl Default for Limits {
@@ -41,6 +52,7 @@ impl Default for Limits {
         Self {
             time: Duration::from_secs(1),
             memory: 256 << 20,
+            fuel: 1 << 34,
         }
     }
 }
@@ -50,7 +62,13 @@ pub type Array<'a> = (&'a str, &'a mut [f32]);
 
 /// The calls a script engine must answer.
 trait Engine {
-    fn has(&self, function: &str) -> bool;
+    /// Loads the module again into fresh state.
+    fn reset(&mut self) -> Result<(), Error>;
+    fn has(&mut self, function: &str) -> bool;
+    /// Fuel left after the last call, if counted.
+    fn fuel_left(&self) -> Option<u64> {
+        None
+    }
     /// `context` is JSON text.
     fn call(&mut self, function: &str, context: &str, arrays: &mut [Array])
     -> Result<Value, Error>;
@@ -59,8 +77,6 @@ trait Engine {
 /// A loaded script. It stays on its loading thread.
 pub struct Script {
     engine: Box<dyn Engine>,
-    /// The name, source and limits that [`Script::reset`] loads.
-    from: (String, String, Limits),
 }
 
 impl Script {
@@ -81,7 +97,6 @@ impl Script {
             let engine = quickjs::Quick::load(name, source, limits)?;
             Ok(Self {
                 engine: Box::new(engine),
-                from: (name.into(), source.into(), limits),
             })
         }
         #[cfg(not(feature = "quickjs"))]
@@ -91,15 +106,32 @@ impl Script {
         }
     }
 
+    /// Loads `source` into the QuickJS wasm guest.
+    #[cfg(feature = "wasm")]
+    pub fn in_guest(
+        guest: &Guest,
+        name: &str,
+        source: &str,
+        limits: Limits,
+    ) -> Result<Self, Error> {
+        let engine = wasm::Wasm::load(guest, name, source, limits)?;
+        Ok(Self {
+            engine: Box::new(engine),
+        })
+    }
+
     /// Loads the module into a new runtime.
     pub fn reset(&mut self) -> Result<(), Error> {
-        let (name, source, limits) = &self.from;
-        *self = Self::load(name, source, *limits)?;
-        Ok(())
+        self.engine.reset()
+    }
+
+    /// Fuel left after the last call, if counted.
+    pub fn fuel_left(&self) -> Option<u64> {
+        self.engine.fuel_left()
     }
 
     /// Whether the script exports `function`.
-    pub fn has(&self, function: &str) -> bool {
+    pub fn has(&mut self, function: &str) -> bool {
         self.engine.has(function)
     }
 
