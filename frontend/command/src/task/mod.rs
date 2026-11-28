@@ -1,5 +1,7 @@
 //! Commands and tasks: one list for CLI and router.
 
+#[cfg(feature = "agent")]
+mod agent;
 mod route;
 #[cfg(test)]
 mod route_test;

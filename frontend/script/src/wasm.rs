@@ -2,7 +2,12 @@
 
 use crate::{Array, Engine, Error, Limits};
 use serde_json::Value;
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
+
+/// Host functions a script calls as `host(name, args)`.
+pub type Host = Rc<RefCell<dyn FnMut(&str, Value) -> Result<Value, String>>>;
 
 /// Why a guest call stopped early.
 pub(crate) enum Trap {
@@ -23,7 +28,7 @@ pub(crate) trait Vm {
 /// A compiled guest module in one wasm runtime.
 pub(crate) trait Runtime: Send + Sync {
     /// A new instance with host imports and fuel.
-    fn start(&self, name: &str, limits: &Limits) -> Result<Box<dyn Vm>, Trap>;
+    fn start(&self, name: &str, limits: &Limits, host: Option<Host>) -> Result<Box<dyn Vm>, Trap>;
 }
 
 /// The compiled guest module. Cheap to clone and `Send`.
@@ -57,17 +62,30 @@ fn guest(name: &str, e: impl std::fmt::Display) -> Error {
     Error::Thrown(name.into(), format!("wasm guest: {e}"))
 }
 
-/// The text one host import prints for the guest.
-pub(crate) fn log_line(name: &str, memory: &[u8], at: u32, len: u32) {
+/// Guest text at `at`, empty when out of bounds.
+pub(crate) fn text(memory: &[u8], at: u32, len: u32) -> String {
     let bytes = memory.get(at as usize..(at as usize).saturating_add(len as usize));
-    let line = String::from_utf8_lossy(bytes.unwrap_or_default());
-    eprintln!("{name}: {line}");
+    String::from_utf8_lossy(bytes.unwrap_or_default()).into_owned()
+}
+
+/// The reply JSON for one host call from the guest.
+pub(crate) fn reply(host: Option<&Host>, name: &str, args: &str) -> Vec<u8> {
+    let args = serde_json::from_str(args).unwrap_or(Value::Null);
+    let out = match host {
+        Some(host) => (host.borrow_mut())(name, args),
+        None => Err(format!("no host function {name}")),
+    };
+    let out = match out {
+        Ok(ok) => serde_json::json!({ "ok": ok }),
+        Err(error) => serde_json::json!({ "error": error }),
+    };
+    out.to_string().into_bytes()
 }
 
 /// Makes `Runtime` and `Vm` for one wasm crate.
 macro_rules! runtime {
     ($rt:ident, $name:ident, $engine:expr, $instantiate:ident) => {
-        use $crate::wasm::{Trap, Vm, log_line};
+        use $crate::wasm::{Host, Trap, Vm, reply, text};
 
         pub(crate) struct $name {
             engine: $rt::Engine,
@@ -88,6 +106,9 @@ macro_rules! runtime {
         struct Data {
             limits: $rt::StoreLimits,
             name: String,
+            host: Option<Host>,
+            /// The last host call's reply, until the guest copies it.
+            reply: Vec<u8>,
         }
 
         struct Live {
@@ -97,12 +118,19 @@ macro_rules! runtime {
         }
 
         impl $crate::wasm::Runtime for $name {
-            fn start(&self, name: &str, limits: &$crate::Limits) -> Result<Box<dyn Vm>, Trap> {
+            fn start(
+                &self,
+                name: &str,
+                limits: &$crate::Limits,
+                host: Option<Host>,
+            ) -> Result<Box<dyn Vm>, Trap> {
                 let other = |e: &dyn std::fmt::Display| Trap::Other(e.to_string());
                 let memory = $rt::StoreLimitsBuilder::new().memory_size(limits.memory);
                 let data = Data {
                     limits: memory.build(),
                     name: name.into(),
+                    host,
+                    reply: Vec::new(),
                 };
                 let mut store = $rt::Store::new(&self.engine, data);
                 store.limiter(|d| &mut d.limits);
@@ -112,10 +140,31 @@ macro_rules! runtime {
                     let memory = caller.get_export("memory").and_then(|e| e.into_memory());
                     if let Some(memory) = memory {
                         let (bytes, data) = memory.data_and_store_mut(&mut caller);
-                        log_line(&data.name, bytes, at, len);
+                        eprintln!("{}: {}", data.name, text(bytes, at, len));
                     }
                 };
                 let linked = linker.func_wrap("env", "tessera_log", log);
+                linked.map_err(|e| other(&e))?;
+                let call = |mut caller: $rt::Caller<Data>, np: u32, nl: u32, ap: u32, al: u32| {
+                    let memory = caller.get_export("memory").and_then(|e| e.into_memory());
+                    let Some(memory) = memory else { return 0 };
+                    let (bytes, data) = memory.data_and_store_mut(&mut caller);
+                    let (name, args) = (text(bytes, np, nl), text(bytes, ap, al));
+                    data.reply = reply(data.host.as_ref(), &name, &args);
+                    data.reply.len() as u32
+                };
+                let linked = linker.func_wrap("env", "tessera_host", call);
+                linked.map_err(|e| other(&e))?;
+                let copy = |mut caller: $rt::Caller<Data>, at: u32| {
+                    let memory = caller.get_export("memory").and_then(|e| e.into_memory());
+                    let Some(memory) = memory else { return };
+                    let (bytes, data) = memory.data_and_store_mut(&mut caller);
+                    let to = bytes.get_mut(at as usize..at as usize + data.reply.len());
+                    if let Some(to) = to {
+                        to.copy_from_slice(&data.reply);
+                    }
+                };
+                let linked = linker.func_wrap("env", "tessera_reply", copy);
                 linked.map_err(|e| other(&e))?;
                 // A fixed clock keeps runs repeatable.
                 let clock = || -> f64 { 0.0 };
@@ -168,17 +217,25 @@ pub(crate) struct Wasm {
     name: String,
     source: String,
     limits: Limits,
+    host: Option<Host>,
     /// `None` after a trap, so the next call starts fresh.
     live: Option<Box<dyn Vm>>,
 }
 
 impl Wasm {
-    pub fn load(guest: &Guest, name: &str, source: &str, limits: Limits) -> Result<Self, Error> {
+    pub fn load(
+        guest: &Guest,
+        name: &str,
+        source: &str,
+        limits: Limits,
+        host: Option<Host>,
+    ) -> Result<Self, Error> {
         let mut wasm = Self {
             guest: guest.clone(),
             name: name.into(),
             source: source.into(),
             limits,
+            host,
             live: None,
         };
         wasm.reset()?;
@@ -190,7 +247,7 @@ impl Wasm {
         let mut live = self
             .guest
             .0
-            .start(&self.name, &self.limits)
+            .start(&self.name, &self.limits, self.host.clone())
             .map_err(|t| self.trapped(t))?;
         let budget = self.limits.memory as u32 / 4 * 3;
         let status = self.run(live.as_mut(), |live, put| {

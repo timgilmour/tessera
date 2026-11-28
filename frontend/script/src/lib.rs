@@ -12,7 +12,7 @@ mod wasmi;
 mod wasmtime;
 
 #[cfg(feature = "wasm")]
-pub use wasm::Guest;
+pub use wasm::{Guest, Host};
 #[cfg(all(test, feature = "quickjs"))]
 mod quickjs_test;
 
@@ -118,7 +118,19 @@ impl Script {
         source: &str,
         limits: Limits,
     ) -> Result<Self, Error> {
-        let engine = wasm::Wasm::load(guest, name, source, limits)?;
+        Self::with_host(guest, name, source, limits, None)
+    }
+
+    /// Loads `source` into the guest, with `host(name, args)` calling `host`.
+    #[cfg(feature = "wasm")]
+    pub fn with_host(
+        guest: &Guest,
+        name: &str,
+        source: &str,
+        limits: Limits,
+        host: Option<Host>,
+    ) -> Result<Self, Error> {
+        let engine = wasm::Wasm::load(guest, name, source, limits, host)?;
         Ok(Self {
             engine: Box::new(engine),
         })

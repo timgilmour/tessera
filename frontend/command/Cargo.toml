@@ -16,6 +16,8 @@ rocm = ["tessera-serve/rocm"]
 intel = ["tessera-serve/intel"]
 # Step scripts through QuickJS. It builds C. Off by default.
 script = ["tessera-serve/script"]
+# Chat loops in JavaScript, run in the QuickJS wasm guest. Off by default.
+agent = ["dep:tessera-script", "tessera-script/wasm"]
 
 [dependencies]
 include_dir = "0.7"
@@ -25,6 +27,7 @@ tessera-chat = { workspace = true }
 tessera-engine = { workspace = true }
 tessera-frontend-settings = { workspace = true }
 tessera-recipe = { workspace = true }
+tessera-script = { workspace = true, optional = true }
 tessera-serve = { workspace = true }
 tessera-tasks = { workspace = true }
 serde_json = "1"

@@ -1,8 +1,14 @@
-use crate::{Error, Guest, Limits, Script};
+use crate::{Error, Guest, Host, Limits, Script};
 use serde_json::json;
+use std::cell::RefCell;
+use std::rc::Rc;
 
 /// The guest in each runtime, if this host has it.
 fn load(source: &str, limits: Limits) -> Vec<Script> {
+    hosted(source, limits, None)
+}
+
+fn hosted(source: &str, limits: Limits, host: Option<Host>) -> Vec<Script> {
     let Some(dir) = tessera_testkit::reference("qjs-guest") else {
         eprintln!("no qjs-guest here; skipped");
         return Vec::new();
@@ -14,7 +20,7 @@ fn load(source: &str, limits: Limits) -> Vec<Script> {
             continue;
         }
         let guest = guest.unwrap();
-        scripts.push(Script::in_guest(&guest, "test.js", source, limits).unwrap());
+        scripts.push(Script::with_host(&guest, "test.js", source, limits, host.clone()).unwrap());
     }
     scripts
 }
@@ -59,5 +65,22 @@ export function ok(s) { return 7 }";
         let got = s.call("hog", &json!({}), &mut []);
         assert!(matches!(got, Err(Error::Memory(..))), "{got:?}");
         assert_eq!(s.call("ok", &json!({}), &mut []).unwrap(), json!(7));
+    }
+}
+
+#[test]
+fn guest_calls_host() {
+    let source = "export function ask(s) {
+  const sum = host('add', { x: s.x });
+  try { host('nope', null) } catch (e) { return { sum, e: e.message } }
+}";
+    let add = |name: &str, args: serde_json::Value| match name {
+        "add" => Ok(json!(args["x"].as_f64().unwrap_or_default() + 1.0)),
+        _ => Err(format!("no {name}")),
+    };
+    let host: Host = Rc::new(RefCell::new(add));
+    for mut s in hosted(source, Limits::default(), Some(host)) {
+        let got = s.call("ask", &json!({ "x": 2 }), &mut []).unwrap();
+        assert_eq!(got, json!({ "sum": 3, "e": "no nope" }));
     }
 }

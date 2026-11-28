@@ -18,6 +18,7 @@ cuda = ["tessera-command/cuda"]
 rocm = ["tessera-command/rocm"]
 intel = ["tessera-command/intel"]
 script = ["tessera-command/script"]
+agent = ["tessera-command/agent"]
 
 [dependencies]
 tessera-command = { workspace = true, default-features = false }
