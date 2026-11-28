@@ -1,27 +1,54 @@
-//! QuickJS compiled to wasm, run in wasmi with fuel limits.
+//! QuickJS compiled to wasm, run with fuel and memory limits.
 
 use crate::{Array, Engine, Error, Limits};
 use serde_json::Value;
-use wasmi::{
-    Caller, Config, Instance, Linker, Memory, Module, Store, StoreLimits, StoreLimitsBuilder,
-    TypedFunc,
-};
+use std::sync::Arc;
+
+/// Why a guest call stopped early.
+pub(crate) enum Trap {
+    Fuel,
+    Memory,
+    Other(String),
+}
+
+/// One guest instance in a wasm runtime.
+pub(crate) trait Vm {
+    /// Calls an export. A void export returns 0 here.
+    fn call(&mut self, name: &str, args: &[u32]) -> Result<u32, Trap>;
+    fn memory(&mut self) -> &mut [u8];
+    fn set_fuel(&mut self, fuel: u64) -> Result<(), String>;
+    fn fuel(&self) -> Option<u64>;
+}
+
+/// A compiled guest module in one wasm runtime.
+pub(crate) trait Runtime: Send + Sync {
+    /// A new instance with host imports and fuel.
+    fn start(&self, name: &str, limits: &Limits) -> Result<Box<dyn Vm>, Trap>;
+}
 
 /// The compiled guest module. Cheap to clone and `Send`.
 #[derive(Clone)]
-pub struct Guest {
-    engine: wasmi::Engine,
-    module: Module,
-}
+pub struct Guest(Arc<dyn Runtime>);
 
 impl Guest {
-    /// Compiles the guest's wasm bytes.
+    /// Compiles the guest for the wasmi interpreter.
     pub fn new(bytes: &[u8]) -> Result<Self, Error> {
-        let mut config = Config::default();
-        config.consume_fuel(true);
-        let engine = wasmi::Engine::new(&config);
-        let module = Module::new(&engine, bytes).map_err(|e| guest("guest", e))?;
-        Ok(Self { engine, module })
+        let runtime = crate::wasmi::Wasmi::new(bytes).map_err(|e| guest("guest", e))?;
+        Ok(Self(Arc::new(runtime)))
+    }
+
+    /// Compiles the guest to machine code with wasmtime.
+    pub fn compiled(bytes: &[u8]) -> Result<Self, Error> {
+        #[cfg(feature = "wasmtime")]
+        {
+            let runtime = crate::wasmtime::Wasmtime::new(bytes);
+            Ok(Self(Arc::new(runtime.map_err(|e| guest("guest", e))?)))
+        }
+        #[cfg(not(feature = "wasmtime"))]
+        {
+            let _ = bytes;
+            Err(Error::Unsupported)
+        }
     }
 }
 
@@ -30,19 +57,110 @@ fn guest(name: &str, e: impl std::fmt::Display) -> Error {
     Error::Thrown(name.into(), format!("wasm guest: {e}"))
 }
 
-struct Data {
-    limits: StoreLimits,
-    name: String,
+/// The text one host import prints for the guest.
+pub(crate) fn log_line(name: &str, memory: &[u8], at: u32, len: u32) {
+    let bytes = memory.get(at as usize..(at as usize).saturating_add(len as usize));
+    let line = String::from_utf8_lossy(bytes.unwrap_or_default());
+    eprintln!("{name}: {line}");
 }
 
-/// One instance, its memory and the exports a call uses.
-struct Live {
-    store: Store<Data>,
-    memory: Memory,
-    alloc: TypedFunc<u32, u32>,
-    free: TypedFunc<(u32, u32), ()>,
-    instance: Instance,
+/// Makes `Runtime` and `Vm` for one wasm crate.
+macro_rules! runtime {
+    ($rt:ident, $name:ident, $engine:expr, $instantiate:ident) => {
+        use $crate::wasm::{Trap, Vm, log_line};
+
+        pub(crate) struct $name {
+            engine: $rt::Engine,
+            module: $rt::Module,
+        }
+
+        impl $name {
+            pub fn new(bytes: &[u8]) -> Result<Self, $rt::Error> {
+                let mut config = $rt::Config::default();
+                config.consume_fuel(true);
+                let make: fn(&$rt::Config) -> Result<$rt::Engine, $rt::Error> = $engine;
+                let engine = make(&config)?;
+                let module = $rt::Module::new(&engine, bytes)?;
+                Ok(Self { engine, module })
+            }
+        }
+
+        struct Data {
+            limits: $rt::StoreLimits,
+            name: String,
+        }
+
+        struct Live {
+            store: $rt::Store<Data>,
+            memory: $rt::Memory,
+            instance: $rt::Instance,
+        }
+
+        impl $crate::wasm::Runtime for $name {
+            fn start(&self, name: &str, limits: &$crate::Limits) -> Result<Box<dyn Vm>, Trap> {
+                let other = |e: &dyn std::fmt::Display| Trap::Other(e.to_string());
+                let memory = $rt::StoreLimitsBuilder::new().memory_size(limits.memory);
+                let data = Data {
+                    limits: memory.build(),
+                    name: name.into(),
+                };
+                let mut store = $rt::Store::new(&self.engine, data);
+                store.limiter(|d| &mut d.limits);
+                store.set_fuel(limits.fuel).map_err(|e| other(&e))?;
+                let mut linker = $rt::Linker::<Data>::new(&self.engine);
+                let log = |mut caller: $rt::Caller<Data>, at: u32, len: u32| {
+                    let memory = caller.get_export("memory").and_then(|e| e.into_memory());
+                    if let Some(memory) = memory {
+                        let (bytes, data) = memory.data_and_store_mut(&mut caller);
+                        log_line(&data.name, bytes, at, len);
+                    }
+                };
+                let linked = linker.func_wrap("env", "tessera_log", log);
+                linked.map_err(|e| other(&e))?;
+                // A fixed clock keeps runs repeatable.
+                let clock = || -> f64 { 0.0 };
+                let linked = linker.func_wrap("env", "__rquickjs_host_now_us", clock);
+                linked.map_err(|e| other(&e))?;
+                let instance = linker
+                    .$instantiate(&mut store, &self.module)
+                    .map_err(trap)?;
+                let memory = instance.get_memory(&mut store, "memory");
+                let memory = memory.ok_or_else(|| Trap::Other("no memory export".into()))?;
+                Ok(Box::new(Live {
+                    store,
+                    memory,
+                    instance,
+                }))
+            }
+        }
+
+        impl Vm for Live {
+            fn call(&mut self, name: &str, args: &[u32]) -> Result<u32, Trap> {
+                let f = self.instance.get_func(&mut self.store, name);
+                let f = f.ok_or_else(|| Trap::Other(format!("no export {name}")))?;
+                let args: Vec<$rt::Val> = args.iter().map(|&a| $rt::Val::I32(a as i32)).collect();
+                let mut out = [$rt::Val::I32(0)];
+                let n = f.ty(&self.store).results().len().min(1);
+                f.call(&mut self.store, &args, &mut out[..n])
+                    .map_err(trap)?;
+                Ok(out[0].i32().unwrap_or_default() as u32)
+            }
+
+            fn memory(&mut self) -> &mut [u8] {
+                self.memory.data_mut(&mut self.store)
+            }
+
+            fn set_fuel(&mut self, fuel: u64) -> Result<(), String> {
+                self.store.set_fuel(fuel).map_err(|e| e.to_string())
+            }
+
+            fn fuel(&self) -> Option<u64> {
+                self.store.get_fuel().ok()
+            }
+        }
+    };
 }
+pub(crate) use runtime;
 
 /// A script in its own guest instance.
 pub(crate) struct Wasm {
@@ -51,7 +169,7 @@ pub(crate) struct Wasm {
     source: String,
     limits: Limits,
     /// `None` after a trap, so the next call starts fresh.
-    live: Option<Live>,
+    live: Option<Box<dyn Vm>>,
 }
 
 impl Wasm {
@@ -68,110 +186,69 @@ impl Wasm {
     }
 
     /// A new instance with the module loaded.
-    fn start(&self) -> Result<Live, Error> {
-        let name = &self.name;
-        let limits = StoreLimitsBuilder::new()
-            .memory_size(self.limits.memory)
-            .build();
-        let data = Data {
-            limits,
-            name: name.clone(),
-        };
-        let mut store = Store::new(&self.guest.engine, data);
-        store.limiter(|d| &mut d.limits);
-        let mut linker = Linker::<Data>::new(&self.guest.engine);
-        let log = |caller: Caller<Data>, at: u32, len: u32| {
-            let memory = caller.get_export("memory").and_then(|e| e.into_memory());
-            let Some(memory) = memory else { return };
-            let bytes = memory.data(&caller).get(at as usize..(at + len) as usize);
-            let line = String::from_utf8_lossy(bytes.unwrap_or_default());
-            eprintln!("{}: {line}", caller.data().name);
-        };
-        linker
-            .func_wrap("env", "tessera_log", log)
-            .map_err(|e| guest(name, e))?;
-        // A fixed clock keeps runs repeatable.
-        let clock = || -> f64 { 0.0 };
-        let clock = linker.func_wrap("env", "__rquickjs_host_now_us", clock);
-        clock.map_err(|e| guest(name, e))?;
-        store
-            .set_fuel(self.limits.fuel)
-            .map_err(|e| guest(name, e))?;
-        let instance = linker.instantiate_and_start(&mut store, &self.guest.module);
-        let instance = instance.map_err(|e| self.trapped(e))?;
-        let memory = instance.get_memory(&store, "memory");
-        let memory = memory.ok_or_else(|| guest(name, "no memory export"))?;
-        let alloc = instance.get_typed_func(&store, "buf_alloc");
-        let free = instance.get_typed_func(&store, "buf_free");
-        let mut live = Live {
-            store,
-            memory,
-            alloc: alloc.map_err(|e| guest(name, e))?,
-            free: free.map_err(|e| guest(name, e))?,
-            instance,
-        };
-        let (source, budget) = (self.source.clone(), self.limits.memory as u32 / 4 * 3);
-        let status = self.run(&mut live, |live, put| {
-            let (n, s) = (put(live, name.as_bytes())?, put(live, source.as_bytes())?);
-            let f = live
-                .instance
-                .get_typed_func::<(u32, u32, u32, u32, u32), u32>(&live.store, "load");
-            let f = f.map_err(|e| guest(name, e))?;
-            f.call(&mut live.store, (n.0, n.1, s.0, s.1, budget))
-                .map_err(|e| self.trapped(e))
+    fn start(&self) -> Result<Box<dyn Vm>, Error> {
+        let mut live = self
+            .guest
+            .0
+            .start(&self.name, &self.limits)
+            .map_err(|t| self.trapped(t))?;
+        let budget = self.limits.memory as u32 / 4 * 3;
+        let status = self.run(live.as_mut(), |live, put| {
+            let n = put(live, self.name.as_bytes())?;
+            let s = put(live, self.source.as_bytes())?;
+            self.call_vm(live, "load", &[n.0, n.1, s.0, s.1, budget])
         })?;
-        self.status(&mut live, status)?;
+        self.status(live.as_mut(), status)?;
         Ok(live)
+    }
+
+    fn call_vm(&self, live: &mut dyn Vm, name: &str, args: &[u32]) -> Result<u32, Error> {
+        live.call(name, args).map_err(|t| self.trapped(t))
     }
 
     /// Runs `f` with `put`, then frees what `put` copied in.
     fn run<T>(
         &self,
-        live: &mut Live,
+        live: &mut dyn Vm,
         f: impl FnOnce(
-            &mut Live,
-            &mut dyn FnMut(&mut Live, &[u8]) -> Result<(u32, u32), Error>,
+            &mut dyn Vm,
+            &mut dyn FnMut(&mut dyn Vm, &[u8]) -> Result<(u32, u32), Error>,
         ) -> Result<T, Error>,
     ) -> Result<T, Error> {
         let mut held = Vec::new();
-        let mut put = |live: &mut Live, bytes: &[u8]| -> Result<(u32, u32), Error> {
-            let len = bytes.len() as u32;
-            let at = live
-                .alloc
-                .call(&mut live.store, len)
-                .map_err(|e| self.trapped(e))?;
-            let memory = live.memory;
-            memory
-                .write(&mut live.store, at as usize, bytes)
-                .map_err(|e| guest(&self.name, e))?;
+        let mut put = |live: &mut dyn Vm, bytes: &[u8]| -> Result<(u32, u32), Error> {
+            let (at, len) = self.alloc(live, bytes.len())?;
+            live.memory()[at as usize..][..bytes.len()].copy_from_slice(bytes);
             held.push((at, len));
             Ok((at, len))
         };
         let out = f(live, &mut put);
         for (at, len) in held {
-            let _ = live.free.call(&mut live.store, (at, len));
+            let _ = live.call("buf_free", &[at, len]);
         }
         out
     }
 
+    /// Guest memory for `len` bytes, checked against the memory bounds.
+    fn alloc(&self, live: &mut dyn Vm, len: usize) -> Result<(u32, u32), Error> {
+        let at = self.call_vm(live, "buf_alloc", &[len as u32])?;
+        if live.memory().len() < at as usize + len {
+            return Err(guest(&self.name, "allocation out of bounds"));
+        }
+        Ok((at, len as u32))
+    }
+
     /// The guest's output text after a call.
-    fn output(&self, live: &mut Live) -> Result<String, Error> {
-        let get = |live: &mut Live, name: &str| -> Result<u32, Error> {
-            let f = live.instance.get_typed_func::<(), u32>(&live.store, name);
-            let f = f.map_err(|e| guest(&self.name, e))?;
-            f.call(&mut live.store, ()).map_err(|e| self.trapped(e))
-        };
-        let (at, len) = (get(live, "out_ptr")?, get(live, "out_len")?);
-        let bytes = live
-            .memory
-            .data(&live.store)
-            .get(at as usize..(at + len) as usize);
+    fn output(&self, live: &mut dyn Vm) -> Result<String, Error> {
+        let at = self.call_vm(live, "out_ptr", &[])? as usize;
+        let len = self.call_vm(live, "out_len", &[])? as usize;
+        let bytes = live.memory().get(at..at + len);
         let bytes = bytes.ok_or_else(|| guest(&self.name, "output out of bounds"))?;
         Ok(String::from_utf8_lossy(bytes).into_owned())
     }
 
     /// The result for a guest status and its output text.
-    fn status(&self, live: &mut Live, status: u32) -> Result<String, Error> {
+    fn status(&self, live: &mut dyn Vm, status: u32) -> Result<String, Error> {
         let out = self.output(live)?;
         let name = self.name.clone();
         match status {
@@ -183,27 +260,23 @@ impl Wasm {
     }
 
     /// The error for a trap. The instance is then unusable.
-    fn trapped(&self, e: wasmi::Error) -> Error {
+    fn trapped(&self, trap: Trap) -> Error {
         let name = self.name.clone();
-        let text = e.to_string();
-        match e.as_trap_code() {
-            Some(wasmi::core::TrapCode::OutOfFuel) => Error::Fuel(name, self.limits.fuel),
-            _ if text.contains("memory") || text.contains("unreachable") => {
-                Error::Memory(name, self.limits.memory)
-            }
-            _ => guest(&name, text),
+        match trap {
+            Trap::Fuel => Error::Fuel(name, self.limits.fuel),
+            Trap::Memory => Error::Memory(name, self.limits.memory),
+            Trap::Other(text) => guest(&name, text),
         }
     }
 
     fn call_live(
         &self,
-        live: &mut Live,
+        live: &mut dyn Vm,
         function: &str,
         context: &str,
         arrays: &mut [Array],
     ) -> Result<Value, Error> {
-        live.store
-            .set_fuel(self.limits.fuel)
+        live.set_fuel(self.limits.fuel)
             .map_err(|e| guest(&self.name, e))?;
         let status = self.run(live, |live, put| {
             let f = put(live, function.as_bytes())?;
@@ -212,14 +285,8 @@ impl Wasm {
             for (name, data) in arrays.iter() {
                 let n = put(live, name.as_bytes())?;
                 // The guest takes ownership of this buffer.
-                let len = data.len() as u32 * 4;
-                let at = live
-                    .alloc
-                    .call(&mut live.store, len)
-                    .map_err(|e| self.trapped(e))?;
-                let memory = live.memory.data_mut(&mut live.store);
-                let to = memory.get_mut(at as usize..(at + len) as usize);
-                let to = to.ok_or_else(|| guest(&self.name, "array out of bounds"))?;
+                let (at, len) = self.alloc(live, data.len() * 4)?;
+                let to = &mut live.memory()[at as usize..][..len as usize];
                 for (to, v) in to.as_chunks_mut::<4>().0.iter_mut().zip(data.iter()) {
                     *to = v.to_ne_bytes();
                 }
@@ -227,22 +294,15 @@ impl Wasm {
             }
             let bytes: Vec<u8> = desc.iter().flat_map(|v| v.to_le_bytes()).collect();
             let d = put(live, &bytes)?;
-            let call = live
-                .instance
-                .get_typed_func::<(u32, u32, u32, u32, u32, u32), u32>(&live.store, "call");
-            let call = call.map_err(|e| guest(&self.name, e))?;
-            let args = (f.0, f.1, c.0, c.1, d.0, arrays.len() as u32);
-            let status = call
-                .call(&mut live.store, args)
-                .map_err(|e| self.trapped(e))?;
+            let args = [f.0, f.1, c.0, c.1, d.0, arrays.len() as u32];
+            let status = self.call_vm(live, "call", &args)?;
             if status == 0 {
-                let memory = live.memory.data(&live.store);
+                let memory = live.memory();
                 for (i, (_, data)) in arrays.iter_mut().enumerate() {
                     let field = d.0 as usize + i * 16 + 8;
                     let at = memory.get(field..field + 4).and_then(|b| b.try_into().ok());
-                    let at =
-                        u32::from_le_bytes(at.ok_or_else(|| guest(&self.name, "bad descriptor"))?)
-                            as usize;
+                    let at = at.ok_or_else(|| guest(&self.name, "bad descriptor"))?;
+                    let at = u32::from_le_bytes(at) as usize;
                     let from = memory.get(at..at + data.len() * 4);
                     let from = from.ok_or_else(|| guest(&self.name, "array out of bounds"))?;
                     for (to, b) in data.iter_mut().zip(from.as_chunks::<4>().0) {
@@ -259,7 +319,7 @@ impl Wasm {
 
 impl Engine for Wasm {
     fn fuel_left(&self) -> Option<u64> {
-        self.live.as_ref().and_then(|l| l.store.get_fuel().ok())
+        self.live.as_ref().and_then(|l| l.fuel())
     }
 
     fn reset(&mut self) -> Result<(), Error> {
@@ -272,13 +332,9 @@ impl Engine for Wasm {
         let Some(mut live) = self.live.take() else {
             return false;
         };
-        let found = self.run(&mut live, |live, put| {
+        let found = self.run(live.as_mut(), |live, put| {
             let n = put(live, function.as_bytes())?;
-            let f = live
-                .instance
-                .get_typed_func::<(u32, u32), u32>(&live.store, "has");
-            let f = f.map_err(|e| guest(&self.name, e))?;
-            f.call(&mut live.store, n).map_err(|e| self.trapped(e))
+            self.call_vm(live, "has", &[n.0, n.1])
         });
         self.live = Some(live);
         found.is_ok_and(|f| f == 1)
@@ -294,7 +350,7 @@ impl Engine for Wasm {
             Some(live) => live,
             None => self.start()?,
         };
-        let out = self.call_live(&mut live, function, context, arrays);
+        let out = self.call_live(live.as_mut(), function, context, arrays);
         // A trapped guest is in an unknown state.
         let trapped = matches!(&out, Err(Error::Fuel(..)) | Err(Error::Memory(..)));
         if !trapped {

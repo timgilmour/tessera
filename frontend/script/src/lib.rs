@@ -6,6 +6,10 @@ mod quickjs;
 mod wasm;
 #[cfg(all(test, feature = "wasm"))]
 mod wasm_test;
+#[cfg(feature = "wasm")]
+mod wasmi;
+#[cfg(feature = "wasmtime")]
+mod wasmtime;
 
 #[cfg(feature = "wasm")]
 pub use wasm::Guest;
