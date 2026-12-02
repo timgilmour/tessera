@@ -10,7 +10,7 @@ use std::rc::Rc;
 use tessera_chat::Message;
 use tessera_script::{Guest, Host, Limits, Script};
 use tessera_tasks::api::Format;
-use tessera_tasks::task::{Sink, Task};
+use tessera_tasks::task::Task;
 
 /// Chat, with each turn run by a script.
 #[derive(Task)]
@@ -22,7 +22,7 @@ struct Agent {
     /// The script that runs each turn.
     #[arg(value = "<file.js>")]
     script: Option<PathBuf>,
-    /// The QuickJS wasm guest.
+    /// A QuickJS wasm guest in place of the bundled one.
     #[arg(value = "<file.wasm>")]
     guest: Option<PathBuf>,
     /// Run the tasks the script picks without asking.
@@ -35,12 +35,18 @@ fn failed(e: impl std::fmt::Display) -> Stop {
 
 pub fn chat(args: &[String]) -> Result<(), Stop> {
     let agent = Agent::parse(args, &|_| None).map_err(|_| Stop::Usage)?;
-    let (Some(path), Some(guest)) = (agent.script, agent.guest) else {
-        return Err(failed("--script needs --guest <file.wasm>"));
+    let Some(path) = agent.script else {
+        return Err(Stop::Usage);
     };
     let source = std::fs::read_to_string(&path).map_err(|e| failed(format!("{path:?}: {e}")))?;
-    let bytes = std::fs::read(&guest).map_err(|e| failed(format!("{guest:?}: {e}")))?;
-    let guest = Guest::new(&bytes).map_err(failed)?;
+    let guest = match agent.guest {
+        Some(guest) => {
+            let bytes = std::fs::read(&guest).map_err(|e| failed(format!("{guest:?}: {e}")))?;
+            Guest::new(&bytes)
+        }
+        None => Guest::bundled(),
+    };
+    let guest = guest.map_err(failed)?;
     let session = Session::open(agent.max_tokens, agent.yes)?;
     let host: Host = Rc::new(RefCell::new(move |name: &str, args: Value| {
         call(&session, name, args).map_err(|e| match e {

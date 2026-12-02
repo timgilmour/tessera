@@ -9,11 +9,7 @@ fn load(source: &str, limits: Limits) -> Vec<Script> {
 }
 
 fn hosted(source: &str, limits: Limits, host: Option<Host>) -> Vec<Script> {
-    let Some(dir) = tessera_testkit::reference("qjs-guest") else {
-        eprintln!("no qjs-guest here; skipped");
-        return Vec::new();
-    };
-    let bytes = std::fs::read(dir.join("guest.wasm")).unwrap();
+    let bytes = crate::wasm::bundled_wasm().unwrap();
     let mut scripts = Vec::new();
     for guest in [Guest::new(&bytes), Guest::compiled(&bytes)] {
         if matches!(guest, Err(Error::Unsupported)) {

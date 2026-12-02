@@ -1,10 +1,21 @@
 //! QuickJS compiled to wasm, run with fuel and memory limits.
 
 use crate::{Array, Engine, Error, Limits};
+use flate2::read::GzDecoder;
 use serde_json::Value;
 use std::cell::RefCell;
+use std::io::Read;
 use std::rc::Rc;
 use std::sync::Arc;
+
+/// Unpacks the gzip-compressed QuickJS wasm guest.
+pub(crate) fn bundled_wasm() -> Result<Vec<u8>, Error> {
+    let mut bytes = Vec::with_capacity(tessera_quickjs_wasm::WASM_LEN);
+    GzDecoder::new(tessera_quickjs_wasm::WASM_GZ)
+        .read_to_end(&mut bytes)
+        .map_err(|e| guest("guest", e))?;
+    Ok(bytes)
+}
 
 /// Host functions a script calls as `host(name, args)`.
 pub type Host = Rc<RefCell<dyn FnMut(&str, Value) -> Result<Value, String>>>;
@@ -40,6 +51,11 @@ impl Guest {
     pub fn new(bytes: &[u8]) -> Result<Self, Error> {
         let runtime = crate::wasmi::Wasmi::new(bytes).map_err(|e| guest("guest", e))?;
         Ok(Self(Arc::new(runtime)))
+    }
+
+    /// The bundled QuickJS guest for wasmi.
+    pub fn bundled() -> Result<Self, Error> {
+        Self::new(&bundled_wasm()?)
     }
 
     /// Compiles the guest to machine code with wasmtime.
