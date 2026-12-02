@@ -43,6 +43,8 @@ struct Shared {
 enum Msg {
     Allow,
     Deny,
+    /// The chat editor asked for the keys.
+    Focus,
 }
 
 impl Shared {

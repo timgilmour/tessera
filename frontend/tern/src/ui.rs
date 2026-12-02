@@ -114,6 +114,10 @@ fn body(
         shared.lock().input(input, shared.now());
         shared.changed.notify_all();
     }
+    let refocus = std::mem::take(&mut shared.lock().refocus);
+    if refocus && let Some(sf) = open.chat {
+        session.focus(sf, Some("dock.ed"))?;
+    }
     if open.flow.is_none() && !shared.lock().is_empty() {
         open.flow = Some(open_flow(session)?);
     }
@@ -175,7 +179,10 @@ impl Ui {
             }
             if body(&mut session, &shared, &mut open).is_err() {
                 drop(session);
-                shared.change(|s, _| s.dead = true);
+                shared.change(|s, now| {
+                    s.dead = true;
+                    s.end_chat(now);
+                });
                 let value = join(handle);
                 println!("{}", shared.lock().view(shared.now()).plain(80));
                 return Ended::Done(value);

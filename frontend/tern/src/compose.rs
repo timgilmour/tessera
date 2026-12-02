@@ -81,7 +81,9 @@ impl Compose {
             return None;
         }
         if key.name == "paste" {
-            self.insert(key.text.as_deref().unwrap_or_default());
+            if let Some(text) = &key.text {
+                self.insert(text);
+            }
             return None;
         }
         if let Some(text) = key.typed() {

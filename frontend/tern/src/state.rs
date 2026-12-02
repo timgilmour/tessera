@@ -70,6 +70,8 @@ pub(crate) struct State {
     turns: usize,
     /// A sent line for `turn`. `Some(None)` ends the chat.
     typed: Option<Option<String>>,
+    /// The editor asked for the keys back.
+    pub(crate) refocus: bool,
 }
 
 impl State {
@@ -182,6 +184,8 @@ impl State {
             self.quit = true;
         } else if self.ask.is_some() && self.answer().is_none() {
             self.reply(&input);
+        } else if let Input::Msg(Msg::Focus, _) = &input {
+            self.refocus = true;
         } else if let Input::Key(key) = &input
             && self.mode == Mode::Chat
             && let Some(typed) = self.compose.key(key)
@@ -230,14 +234,21 @@ impl State {
                 self.typed = Some(Some(line));
             }
             Typed::End => {
-                self.mode = Mode::Flow;
-                let chat = self.chat.as_mut().expect("a chat to end");
-                chat.1 = Some(self.entries.len());
-                let turns = self.turns;
-                self.push(Block::Note(format!("chat ended: {turns} turns")), now);
+                self.end_chat(now);
                 self.typed = Some(None);
             }
         }
+    }
+
+    /// Closes an open chat, noting its turns.
+    pub(crate) fn end_chat(&mut self, now: Duration) {
+        let Some((_, to @ None)) = &mut self.chat else {
+            return;
+        };
+        *to = Some(self.entries.len());
+        self.mode = Mode::Flow;
+        let turns = self.turns;
+        self.push(Block::Note(format!("chat ended: {turns} turns")), now);
     }
 
     /// The command returned: settles the steps.
@@ -279,7 +290,8 @@ impl State {
     /// The flow view. Rebuilds only changed blocks and open steps.
     pub(crate) fn view(&mut self, now: Duration) -> View<Msg> {
         let hidden = match self.chat {
-            Some((from, to)) => from..to.unwrap_or(self.entries.len()),
+            Some((from, Some(to))) => from..to,
+            Some((from, None)) => from..self.entries.len(),
             None => 0..0,
         };
         let mut nodes = Vec::with_capacity(self.entries.len());
@@ -312,7 +324,8 @@ impl State {
             .key("ed")
             .text(self.compose.draft())
             .cursor(self.compose.cursor_utf16())
-            .placeholder("Message (Enter sends, Esc ends)");
+            .placeholder("Message (Enter sends, Esc ends)")
+            .on_focus(Msg::Focus);
         let turns = ui::seg(format!("{} turns", self.turns)).side(Side::Right);
         let status = ui::status()
             .key("bar")
