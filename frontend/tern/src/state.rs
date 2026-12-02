@@ -278,8 +278,8 @@ impl State {
         };
         *to = Some(self.entries.len());
         self.mode = Mode::Flow;
-        let turns = self.turns;
-        self.push(Block::Note(format!("chat ended: {turns} turns")), now);
+        let turns = turns(self.turns);
+        self.push(Block::Note(format!("chat ended: {turns}")), now);
     }
 
     /// The command returned: settles the steps.
@@ -320,10 +320,11 @@ impl State {
 
     /// The flow view. Rebuilds only changed blocks and open steps.
     pub(crate) fn view(&mut self, now: Duration) -> View<Msg> {
-        let hidden = match self.chat {
-            Some((from, Some(to))) => from..to,
-            Some((from, None)) => from..self.entries.len(),
-            None => 0..0,
+        // An open chat draws on its own surface.
+        let (hidden, ended) = match self.chat {
+            Some((from, Some(to))) => (0..0, from..to),
+            Some((from, None)) => (from..self.entries.len(), 0..0),
+            None => (0..0, 0..0),
         };
         let mut nodes = Vec::with_capacity(self.entries.len());
         for (i, entry) in self.entries.iter_mut().enumerate() {
@@ -334,7 +335,11 @@ impl State {
             let node = match &entry.built {
                 Some(node) if !ticking => node.clone(),
                 _ => {
-                    let node = blocks::view(&entry.block, now).key(format!("b{i}"));
+                    let node = match ended.contains(&i) {
+                        true => blocks::chat(&entry.block, now),
+                        false => blocks::view(&entry.block, now),
+                    };
+                    let node = node.key(format!("b{i}"));
                     entry.built = Some(node.clone());
                     node
                 }
@@ -357,15 +362,11 @@ impl State {
             .cursor(self.compose.cursor_utf16())
             .placeholder("Message (Enter sends, Esc ends)")
             .on_focus(Msg::Focus);
-        let turns = match self.turns {
-            1 => "1 turn".to_owned(),
-            n => format!("{n} turns"),
-        };
         let mut status = ui::status().key("bar").child(ui::seg("tesserax chat"));
         if let Some(pace) = &self.pace {
             status = status.child(self.pace_seg(pace, now));
         }
-        let status = status.child(ui::seg(turns).side(Side::Right));
+        let status = status.child(ui::seg(turns(self.turns)).side(Side::Right));
         View::new().main(main).dock(nodes![editor, status])
     }
 
@@ -379,6 +380,14 @@ impl State {
         let secs = now.saturating_sub(pace.first).as_secs_f64();
         let text = format!("generating · {pieces} tokens · {rate:.1} tok/s · {secs:.1} s");
         ui::seg(text).tone(Tone::Accent)
+    }
+}
+
+/// `1 turn`, `2 turns`.
+fn turns(n: usize) -> String {
+    match n {
+        1 => "1 turn".to_owned(),
+        n => format!("{n} turns"),
     }
 }
 
