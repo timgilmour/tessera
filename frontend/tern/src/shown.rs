@@ -46,11 +46,17 @@ fn size_view<M>(v: &Value) -> ui::Col<M> {
         items.push(("Slots", slots.to_string()));
     }
     if let Some(device) = v.get("device") {
-        let name = device.get("name").and_then(|n| n.as_str()).unwrap_or("");
-        let backend = device.get("backend").and_then(|b| b.as_str()).unwrap_or("");
-        if !name.is_empty() || !backend.is_empty() {
-            items.push(("Device", format!("{name} — {backend}")));
-        }
+        let name = device
+            .get("name")
+            .expect("device.name")
+            .as_str()
+            .expect("device.name is a string");
+        let backend = device
+            .get("backend")
+            .expect("device.backend")
+            .as_str()
+            .expect("device.backend is a string");
+        items.push(("Device", format!("{name} — {backend}")));
     }
     if boot.is_none() {
         for (key, value) in [
@@ -139,11 +145,15 @@ fn phases_table<M>(phases: &[Value]) -> Node<M> {
             .mono(true),
     );
     for (i, phase) in phases.iter().enumerate() {
-        let name = phase.get("name").and_then(|n| n.as_str()).unwrap_or("");
-        let seconds = phase.get("seconds").and_then(Value::as_f64).unwrap_or(0.0);
-        let row = TableRow::new(format!("phase{i}"))
-            .cell("name", TextCell::new(name))
-            .cell("seconds", TextCell::new(format!("{seconds:.1}")));
+        let name = phase
+            .get("name")
+            .expect("phase.name")
+            .as_str()
+            .expect("phase.name is a string");
+        let mut row = TableRow::new(format!("phase{i}")).cell("name", TextCell::new(name));
+        if let Some(seconds) = phase.get("seconds").and_then(Value::as_f64) {
+            row = row.cell("seconds", TextCell::new(format!("{seconds:.1}")));
+        }
         table = table.row(row);
     }
     table.into()
@@ -155,23 +165,41 @@ fn kernels_view<M>(v: &Value) -> ui::Col<M> {
         items.push(ui::StatItem::new("Kernels", total.to_string()));
     }
     if let Some(failed) = num(v.get("failed")) {
-        items.push(ui::StatItem::new("Failed", failed.to_string()).tone(Tone::Error));
+        let stat = ui::StatItem::new("Failed", failed.to_string());
+        let stat = if failed > 0 {
+            stat.tone(Tone::Error)
+        } else {
+            stat
+        };
+        items.push(stat);
     }
     if let Some(spilling) = num(v.get("spilling")) {
-        items.push(ui::StatItem::new("Spilling", spilling.to_string()).tone(Tone::Warning));
+        let stat = ui::StatItem::new("Spilling", spilling.to_string());
+        let stat = if spilling > 0 {
+            stat.tone(Tone::Warning)
+        } else {
+            stat
+        };
+        items.push(stat);
     }
     let mut col = ui::col().child(ui::stats(items));
-    let arch = v.get("arch").and_then(|a| a.as_str()).unwrap_or("");
-    let nvrtc = v.get("nvrtc").and_then(|n| n.as_str()).unwrap_or("none");
-    let ptxas = v.get("ptxas").and_then(|p| p.as_str()).unwrap_or("off");
-    let note = spans![
+    let arch = v
+        .get("arch")
+        .expect("arch")
+        .as_str()
+        .expect("arch is a string");
+    let mut note = vec![
         ui::span("arch "),
         ui::span(arch.to_owned()).style(Token::Mono),
-        ui::span(" · nvrtc "),
-        ui::span(nvrtc.to_owned()).style(Token::Mono),
-        ui::span(" · ptxas "),
-        ui::span(ptxas.to_owned()).style(Token::Mono),
     ];
+    if let Some(nvrtc) = v.get("nvrtc").and_then(|n| n.as_str()) {
+        note.push(ui::span(" · nvrtc "));
+        note.push(ui::span(nvrtc.to_owned()).style(Token::Mono));
+    }
+    if let Some(ptxas) = v.get("ptxas").and_then(|p| p.as_str()) {
+        note.push(ui::span(" · ptxas "));
+        note.push(ui::span(ptxas.to_owned()).style(Token::Mono));
+    }
     col = col.child(ui::text(note).tone(Tone::Muted));
     if let Some(kernels) = v.get("kernels").and_then(Value::as_array) {
         col = col.child(kernels_table(kernels));
@@ -179,8 +207,9 @@ fn kernels_view<M>(v: &Value) -> ui::Col<M> {
             if let Some(error) = kernel.get("error").and_then(|e| e.as_str()) {
                 let entry = kernel
                     .get("entry")
-                    .and_then(|e| e.as_str())
-                    .unwrap_or("kernel");
+                    .expect("kernel.entry")
+                    .as_str()
+                    .expect("kernel.entry is a string");
                 let err_card = ui::card()
                     .head(entry.to_owned())
                     .child(ui::code(error.to_owned()))
@@ -209,9 +238,21 @@ fn kernels_table<M>(kernels: &[Value]) -> Node<M> {
             .mono(true),
     );
     for (i, kernel) in kernels.iter().enumerate() {
-        let entry = kernel.get("entry").and_then(|e| e.as_str()).unwrap_or("");
-        let rule = kernel.get("rule").and_then(|r| r.as_str()).unwrap_or("");
-        let kind = kernel.get("kind").and_then(|k| k.as_str()).unwrap_or("");
+        let entry = kernel
+            .get("entry")
+            .expect("kernel.entry")
+            .as_str()
+            .expect("kernel.entry is a string");
+        let rule = kernel
+            .get("rule")
+            .expect("kernel.rule")
+            .as_str()
+            .expect("kernel.rule is a string");
+        let kind = kernel
+            .get("kind")
+            .expect("kernel.kind")
+            .as_str()
+            .expect("kernel.kind is a string");
         let failed = kernel.get("error").and_then(|e| e.as_str()).is_some();
         let dot = if failed { Tone::Error } else { Tone::Success };
         let stats = kernel.get("stats");
@@ -220,22 +261,19 @@ fn kernels_table<M>(kernels: &[Value]) -> Node<M> {
         let spill = stats
             .and_then(|s| s.get("spill_bytes"))
             .and_then(Value::as_u64);
-        let row = TableRow::new(format!("kernel{i}"))
+        let mut row = TableRow::new(format!("kernel{i}"))
             .cell("kernel", TextCell::new(entry).dot(dot))
             .cell("rule", TextCell::new(rule))
-            .cell("kind", TextCell::new(kind))
-            .cell(
-                "regs",
-                TextCell::new(regs.map(|n| n.to_string()).unwrap_or("?".into())),
-            )
-            .cell(
-                "smem",
-                TextCell::new(smem.map(|n| n.to_string()).unwrap_or("?".into())),
-            )
-            .cell(
-                "spill",
-                TextCell::new(spill.map(|n| n.to_string()).unwrap_or("?".into())),
-            );
+            .cell("kind", TextCell::new(kind));
+        if let Some(regs) = regs {
+            row = row.cell("regs", TextCell::new(regs.to_string()));
+        }
+        if let Some(smem) = smem {
+            row = row.cell("smem", TextCell::new(smem.to_string()));
+        }
+        if let Some(spill) = spill {
+            row = row.cell("spill", TextCell::new(spill.to_string()));
+        }
         table = table.row(row);
     }
     table.into()
@@ -249,7 +287,11 @@ fn hosts_view<M>(rows: &[Value]) -> Node<M> {
     table = table.col(Column::new("path", "Path").truncate(Truncate::Middle));
     table = table.col(Column::new("version", "Version").mono(true));
     for (i, row) in rows.iter().enumerate() {
-        let host = row.get("host").and_then(|h| h.as_str()).unwrap_or("");
+        let host = row
+            .get("host")
+            .expect("host.host")
+            .as_str()
+            .expect("host.host is a string");
         let failed = row.get("error").and_then(|e| e.as_str()).is_some();
         let dot = if failed { Tone::Error } else { Tone::Success };
         let mut table_row =
@@ -257,15 +299,13 @@ fn hosts_view<M>(rows: &[Value]) -> Node<M> {
         if let Some(platform) = row.get("platform").and_then(|p| p.as_str()) {
             table_row = table_row.cell("platform", TextCell::new(platform));
         }
-        let state: tern_sdk::ui::Text = match row.get("error").and_then(|e| e.as_str()) {
-            Some(error) => spans![ui::span(error.to_owned()).style(Token::Error)].into(),
-            None => row
-                .get("state")
-                .and_then(|s| s.as_str())
-                .map(|s| spans![ui::span(s.to_owned())].into())
-                .unwrap_or_default(),
-        };
-        table_row = table_row.cell("state", TextCell::new(state));
+        if let Some(error) = row.get("error").and_then(|e| e.as_str()) {
+            let state: tern_sdk::ui::Text =
+                spans![ui::span(error.to_owned()).style(Token::Error)].into();
+            table_row = table_row.cell("state", TextCell::new(state));
+        } else if let Some(state) = row.get("state").and_then(|s| s.as_str()) {
+            table_row = table_row.cell("state", TextCell::new(state));
+        }
         if let Some(path) = row.get("path").and_then(|p| p.as_str()) {
             table_row = table_row.cell("path", TextCell::new(path));
         }

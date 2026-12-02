@@ -122,7 +122,12 @@ impl Sink for Tern {
 
     fn show(&mut self, shown: tessera_tasks::task::Shown<'_>) -> bool {
         let node: tern_sdk::Node<Msg> = view(&shown);
-        self.0.change(|s, now| s.show(node, now));
-        true
+        self.0.change(|s, now| {
+            if s.closed || s.dead {
+                return false;
+            }
+            s.show(node, now);
+            true
+        })
     }
 }
