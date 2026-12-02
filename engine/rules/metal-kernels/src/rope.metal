@@ -1,3 +1,4 @@
+// tessera:safe_math
 // Single-launch in-place RoPE with register-held trig.
 
 #include <metal_stdlib>
@@ -56,6 +57,22 @@ static inline void rp_rotate_pair(
     }
 }
 
+// Cody-Waite phase mod 2pi for positions under 2^24.
+static inline float rp_phase(uint pos, float turn) {
+    float pf = float(pos);
+    float ph = as_type<float>(as_type<uint>(pf) & 0xfffff000u);
+    float pl = pf - ph;
+    float th = as_type<float>(as_type<uint>(turn) & 0xfffff000u);
+    float tl = turn - th;
+    float p_hi = pf * turn;
+    float p_lo = (((ph * th - p_hi) + ph * tl) + pl * th) + pl * tl;
+    float k = float(uint(p_hi * 0.15915494f + 0.5f));
+    float kh = as_type<float>(as_type<uint>(k) & 0xfffff000u);
+    float kl = k - kh;
+    float r = (p_hi - kh * 6.283203125f) - kl * 6.283203125f + p_lo;
+    return (r + kh * 1.7814338e-5f) + kl * 1.7814338e-5f + k * 3.4822065e-9f;
+}
+
 template <uint FMT, bool ADJACENT>
 static inline void rope_body(
     device uchar* x,
@@ -78,7 +95,7 @@ static inline void rope_body(
     }
     uint h_end = min(h0 + heads_per_tg, heads);
     uint pairs = width >> 1u;
-    float pos_f = float(pos_buf[p]);
+    uint pos = pos_buf[p];
 
     if (turned <= ROPE_GROUP) {
         uint shift = max(5u, 32u - clz(turned - 1u));
@@ -89,7 +106,8 @@ static inline void rope_body(
         }
         uint h_off = tid >> shift;
         uint h_step = ROPE_GROUP >> shift;
-        float angle = pos_f * precise::pow(theta, -float(2u * pair) / float(width));
+        float turn = 1.0f / precise::pow(theta, float(2u * pair) / float(width));
+        float angle = rp_phase(pos, turn);
         float c = 0.0f;
         float sn = precise::sincos(angle, c);
         ulong base = ulong(p * heads + h0 + h_off) * ulong(width);
@@ -106,7 +124,8 @@ static inline void rope_body(
     for (uint idx = tid; idx < total; idx += ROPE_GROUP) {
         uint lh = idx / turned;
         uint pair = idx - lh * turned;
-        float angle = pos_f * precise::pow(theta, -float(2u * pair) / float(width));
+        float turn = 1.0f / precise::pow(theta, float(2u * pair) / float(width));
+        float angle = rp_phase(pos, turn);
         float c = 0.0f;
         float sn = precise::sincos(angle, c);
         ulong base = ulong(p * heads + h0 + lh) * ulong(width);
