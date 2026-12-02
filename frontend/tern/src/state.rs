@@ -1,10 +1,12 @@
 //! The views' state: the transcript and the flags.
 
+use crate::compose::{Compose, Typed};
 use crate::steps::Steps;
 use crate::{Msg, blocks};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use tern_sdk::{Input, Node, View};
+use tern_sdk::ui::{self, Side};
+use tern_sdk::{Input, Node, View, nodes};
 use tessera_engine::progress::Event;
 use tessera_tasks::task::Value;
 
@@ -24,6 +26,8 @@ pub(crate) enum Block {
         command: String,
         answer: Option<bool>,
     },
+    /// A line the person sent in a chat.
+    User(String),
     /// A result with its own view.
     Shown(Node<Msg>),
 }
@@ -33,6 +37,14 @@ struct Entry {
     block: Block,
     /// `None` when a reducer changed the block.
     built: Option<Node<Msg>>,
+}
+
+/// The surface the person works in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Mode {
+    #[default]
+    Flow,
+    Chat,
 }
 
 /// The transcript, and the flags the UI loop reads.
@@ -51,6 +63,13 @@ pub(crate) struct State {
     pub(crate) closed: bool,
     /// The connection failed.
     pub(crate) dead: bool,
+    pub(crate) mode: Mode,
+    /// The chat's blocks: the first, and the end once over.
+    chat: Option<(usize, Option<usize>)>,
+    compose: Compose,
+    turns: usize,
+    /// A sent line for `turn`. `Some(None)` ends the chat.
+    typed: Option<Option<String>>,
 }
 
 impl State {
@@ -156,24 +175,68 @@ impl State {
     }
 
     /// One key or control event.
-    pub(crate) fn input(&mut self, input: Input<Msg>) {
-        let allow = match &input {
-            Input::Key(k) if k.is("ctrl+c") => return self.quit = true,
+    pub(crate) fn input(&mut self, input: Input<Msg>, now: Duration) {
+        if let Input::Key(key) = &input
+            && key.is("ctrl+c")
+        {
+            self.quit = true;
+        } else if self.ask.is_some() && self.answer().is_none() {
+            self.reply(&input);
+        } else if let Input::Key(key) = &input
+            && self.mode == Mode::Chat
+            && let Some(typed) = self.compose.key(key)
+        {
+            self.send(typed, now);
+        }
+    }
+
+    /// Answers the waiting `Ask` from a key or a button.
+    fn reply(&mut self, input: &Input<Msg>) {
+        let allow = match input {
             Input::Key(k) if k.is("enter") || k.is("y") => true,
             Input::Key(k) if k.is("escape") || k.is("n") => false,
             Input::Msg(Msg::Allow, _) => true,
             Input::Msg(Msg::Deny, _) => false,
             _ => return,
         };
-        let Some(index) = self.ask else { return };
-        let entry = &mut self.entries[index];
-        if let Block::Ask {
-            answer: answer @ None,
-            ..
-        } = &mut entry.block
-        {
+        let entry = &mut self.entries[self.ask.expect("an ask waits")];
+        if let Block::Ask { answer, .. } = &mut entry.block {
             *answer = Some(allow);
             entry.built = None;
+        }
+    }
+
+    /// Waits for a line. The first wait opens the chat.
+    pub(crate) fn begin_turn(&mut self) {
+        if self.chat.is_none() {
+            self.chat = Some((self.entries.len(), None));
+            self.mode = Mode::Chat;
+        }
+        self.compose.waiting = true;
+    }
+
+    /// The sent line. `Some(None)` ends the chat.
+    pub(crate) fn take_turn(&mut self) -> Option<Option<String>> {
+        self.typed.take()
+    }
+
+    /// Hands a sent line or the chat's end to `turn`.
+    fn send(&mut self, typed: Typed, now: Duration) {
+        self.compose.waiting = false;
+        match typed {
+            Typed::Line(line) => {
+                self.turns += 1;
+                self.push(Block::User(line.clone()), now);
+                self.typed = Some(Some(line));
+            }
+            Typed::End => {
+                self.mode = Mode::Flow;
+                let chat = self.chat.as_mut().expect("a chat to end");
+                chat.1 = Some(self.entries.len());
+                let turns = self.turns;
+                self.push(Block::Note(format!("chat ended: {turns} turns")), now);
+                self.typed = Some(None);
+            }
         }
     }
 
@@ -215,8 +278,15 @@ impl State {
 
     /// The flow view. Rebuilds only changed blocks and open steps.
     pub(crate) fn view(&mut self, now: Duration) -> View<Msg> {
+        let hidden = match self.chat {
+            Some((from, to)) => from..to.unwrap_or(self.entries.len()),
+            None => 0..0,
+        };
         let mut nodes = Vec::with_capacity(self.entries.len());
         for (i, entry) in self.entries.iter_mut().enumerate() {
+            if hidden.contains(&i) {
+                continue;
+            }
             let ticking = matches!(&entry.block, Block::Steps(s) if !s.is_settled());
             let node = match &entry.built {
                 Some(node) if !ticking => node.clone(),
@@ -229,6 +299,26 @@ impl State {
             nodes.push(node);
         }
         View::new().main(nodes)
+    }
+
+    /// The chat view: its blocks, then the editor and status.
+    pub(crate) fn chat_view(&self, now: Duration) -> View<Msg> {
+        let (from, _) = self.chat.expect("a chat view needs a chat");
+        let mut main = ui::col();
+        for (i, entry) in self.entries.iter().enumerate().skip(from) {
+            main = main.child(blocks::chat(&entry.block, now).key(format!("b{i}")));
+        }
+        let editor = ui::editor()
+            .key("ed")
+            .text(self.compose.draft())
+            .cursor(self.compose.cursor_utf16())
+            .placeholder("Message (Enter sends, Esc ends)");
+        let turns = ui::seg(format!("{} turns", self.turns)).side(Side::Right);
+        let status = ui::status()
+            .key("bar")
+            .child(ui::seg("tesserax chat"))
+            .child(turns);
+        View::new().main(main).dock(nodes![editor, status])
     }
 }
 

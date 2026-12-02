@@ -7,8 +7,15 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 use tern_sdk::{Error, Font, Options, Session, Surface, SurfaceOptions};
 
-use crate::state::State;
+use crate::state::{Mode, State};
 use crate::{Msg, SHARED, Shared};
+
+/// The open surfaces.
+#[derive(Default)]
+struct Surfaces {
+    flow: Option<Surface>,
+    chat: Option<Surface>,
+}
 
 /// A connected session, before the command runs.
 pub struct Ui {
@@ -70,28 +77,59 @@ fn read_and_blob(session: &mut Session<Msg>, path: &Path, mime: &str) -> Result<
     session.blob(bytes, Some(mime)).map_err(|_| ())
 }
 
+/// Opens or closes the chat surface, focusing its editor.
+fn chat_surface(
+    session: &mut Session<Msg>,
+    shared: &Shared,
+    open: &mut Surfaces,
+) -> Result<(), Error> {
+    let chat = shared.lock().mode == Mode::Chat;
+    match (chat, open.chat) {
+        (true, None) => {
+            let sf = session.open(
+                SurfaceOptions::inline()
+                    .title("tesserax chat")
+                    .font(Font::Sans),
+            )?;
+            session.render(sf, shared.lock().chat_view(shared.now()))?;
+            session.focus(sf, Some("dock.ed"))?;
+            open.chat = Some(sf);
+        }
+        (false, Some(sf)) => {
+            session.close_surface(sf, false)?;
+            open.chat = None;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// One loop pass: input, surfaces, previews, render.
 fn body(
     session: &mut Session<Msg>,
     shared: &Arc<Shared>,
-    sf: &mut Option<Surface>,
+    open: &mut Surfaces,
 ) -> Result<(), Error> {
-    let input = session.next(None)?;
-    if let Some(input) = input {
-        shared.lock().input(input);
+    if let Some(input) = session.next(None)? {
+        shared.lock().input(input, shared.now());
         shared.changed.notify_all();
     }
-    if sf.is_none() && !shared.lock().is_empty() {
-        *sf = Some(open_flow(session)?);
+    if open.flow.is_none() && !shared.lock().is_empty() {
+        open.flow = Some(open_flow(session)?);
     }
+    chat_surface(session, shared, open)?;
     let previews = shared.lock().previews();
     for (index, path, mime) in previews {
         let blob = read_and_blob(session, &path, mime);
         shared.lock().preview(index, blob);
     }
-    if let Some(surface) = *sf {
+    if let Some(sf) = open.flow {
         let view = shared.lock().view(shared.now());
-        session.render(surface, view)?;
+        session.render(sf, view)?;
+    }
+    if let Some(sf) = open.chat {
+        let view = shared.lock().chat_view(shared.now());
+        session.render(sf, view)?;
     }
     Ok(())
 }
@@ -113,7 +151,7 @@ impl Ui {
                 out
             })
             .expect("spawn the command thread");
-        let mut sf = None;
+        let mut open = Surfaces::default();
         loop {
             let (done, quit, leave) = {
                 let state = shared.lock();
@@ -124,8 +162,8 @@ impl Ui {
                 return Ended::Stopped;
             }
             if done {
-                if let Some(surface) = sf {
-                    let _ = session.render(surface, shared.lock().view(shared.now()));
+                if let Some(sf) = open.flow {
+                    let _ = session.render(sf, shared.lock().view(shared.now()));
                 }
                 let _ = session.close();
                 return Ended::Done(join(handle));
@@ -135,7 +173,7 @@ impl Ui {
                 shared.change(|s, _| s.closed = true);
                 return Ended::Done(join(handle));
             }
-            if body(&mut session, &shared, &mut sf).is_err() {
+            if body(&mut session, &shared, &mut open).is_err() {
                 drop(session);
                 shared.change(|s, _| s.dead = true);
                 let value = join(handle);
