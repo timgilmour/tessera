@@ -106,8 +106,6 @@ pub(crate) struct Page {
     pub(crate) start: Duration,
     /// The model, once ready.
     pub(crate) model: Option<String>,
-    /// The first transcript block the Load tab shows.
-    pub(crate) from: usize,
 }
 
 impl Page {

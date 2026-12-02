@@ -151,7 +151,11 @@ fn requests_body(page: &Page) -> ui::Row<Msg> {
     let mut table = ui::table()
         .key("table")
         .selectable(true)
-        .empty("No requests yet")
+        .empty(match page.filter {
+            Filter::All => "No requests yet",
+            Filter::Active => "No active requests",
+            Filter::Failed => "No failed requests",
+        })
         .on_select(|id| Msg::Row(id.into()))
         .col(
             Column::new("request", "Request")
@@ -226,7 +230,15 @@ fn row_of(run: &Run) -> TableRow {
         .cell("state", TextCell::new(text).dot(tone))
         .cell("tokens", format!("{} → {}", run.prompt, run.tokens()))
         .cell("speed", format!("{:.1} tok/s", speed_of(run)))
-        .cell("time", uptime(time_of(run)))
+        .cell("time", took(time_of(run)))
+}
+
+/// A run's time: tenths of a second under a minute.
+fn took(d: Duration) -> String {
+    match d.as_secs() {
+        0..60 => format!("{:.1} s", d.as_secs_f64()),
+        _ => uptime(d),
+    }
 }
 
 /// The word and dot tone for a phase.

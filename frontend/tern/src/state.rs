@@ -286,7 +286,6 @@ impl State {
         self.page.addr = Some(addr);
         self.page.connections = connections;
         self.page.start = now;
-        self.page.from = self.entries.len();
     }
 
     pub(crate) fn ready(&mut self, model: &str) {
@@ -497,10 +496,10 @@ impl State {
         self.model.as_deref().expect("a chat names its model first")
     }
 
-    /// The serve page, with steps and notes since it opened.
+    /// The serve page, with this process's steps and notes.
     pub(crate) fn page_view(&self, now: Duration) -> View<Msg> {
         let mut load = Vec::new();
-        for (i, entry) in self.entries.iter().enumerate().skip(self.page.from) {
+        for (i, entry) in self.entries.iter().enumerate() {
             if let Block::Steps(_) | Block::Note(_) = entry.block {
                 load.push(blocks::view(&entry.block, now).key(format!("b{i}")));
             }
