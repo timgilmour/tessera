@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use tessera_chat::{ResponseEvent, ResponseParser, ResponseStream, ToolCall};
 use tessera_engine::{Ask, Sampling};
+use tessera_tasks::api::watch::watched;
 use tessera_tasks::api::{Finish, Params, Refused, Step, StepLogprob, ToolChoice, text_logprobs};
 
 /// Validates raw sampling knobs into engine `Sampling`.
@@ -99,22 +100,20 @@ fn finish(f: Finish, called: bool) -> &'static str {
     }
 }
 
-/// An id no other answer from this process shares.
-fn fresh_id(kind: Kind) -> String {
+/// A process-unique answer id, and the route it answers.
+fn fresh_id(kind: Kind) -> (String, &'static str) {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let prefix = match kind {
-        Kind::Text => "cmpl",
-        Kind::Chat => "chatcmpl",
+    let (prefix, route) = match kind {
+        Kind::Text => ("cmpl", "/v1/completions"),
+        Kind::Chat => ("chatcmpl", "/v1/chat/completions"),
     };
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    format!("{prefix}-{:x}{n:x}", wire::now())
+    (format!("{prefix}-{:x}{n:x}", wire::now()), route)
 }
 
 /// Generates a fresh tool-call id unique within this process.
 pub(crate) fn next_call_id() -> String {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    format!("call_{:x}{n:x}", wire::now())
+    wire::next_id("call")
 }
 
 /// A tool-call id unique within this process.
@@ -182,7 +181,7 @@ fn start(
     asked: Option<usize>,
     common: Common,
     parsing: Parsing,
-    ask: Option<Ask>,
+    mut ask: Option<Ask>,
 ) -> Result<Started, Refusal> {
     let generator = model
         .generator
@@ -231,7 +230,7 @@ fn start(
     };
     let (sink, steps) = mpsc::channel();
     let prompt_tokens = prompt.len();
-    let mut ask = ask;
+    let (id, route) = fresh_id(kind);
     let each = move |step: Step| {
         let last = matches!(step, Step::Done { .. });
         let sent = sink.send(step).is_ok();
@@ -241,6 +240,7 @@ fn start(
         }
         sent
     };
+    let each = watched(&id, route, &model.info.name, prompt_tokens, each);
     generator
         .generate_visual(prompt, visual, params, Box::new(each))
         .map_err(|e| match e.downcast_ref::<Refused>() {
@@ -249,7 +249,7 @@ fn start(
         })?;
     Ok(Started {
         kind,
-        id: fresh_id(kind),
+        id,
         model: model.info.name.clone(),
         prompt_tokens,
         stream: common.stream,
