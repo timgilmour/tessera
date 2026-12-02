@@ -19,9 +19,10 @@ impl Run<Source> for Serve {
     fn run(self, source: Source, _: &mut dyn Sink) -> Result<(), Error> {
         let options = source.options(&self.flags)?;
         // No-op when the Tern views already watch.
+        let progress = options.progress.clone();
         watch::set(Arc::new(Lines {
             runs: Mutex::default(),
-            print,
+            print: Box::new(move |line| progress.note(line)),
         }));
         Ok(tessera_serve::start::run(options)?)
     }
@@ -29,15 +30,10 @@ impl Run<Source> for Serve {
 
 crate::task::register!(Serve, crate::task::OnSource, "", true);
 
-/// Writes one request line to stderr.
-fn print(line: &str) {
-    eprintln!("{line}");
-}
-
-/// A stderr line for each finished request.
+/// A line for each finished request, through the load's progress.
 pub(crate) struct Lines {
     pub(crate) runs: Mutex<Vec<Arc<watch::Run>>>,
-    pub(crate) print: fn(&str),
+    pub(crate) print: Box<dyn Fn(&str) + Send + Sync>,
 }
 
 impl Watch for Lines {

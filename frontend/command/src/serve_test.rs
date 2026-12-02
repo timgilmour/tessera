@@ -13,7 +13,7 @@ fn print(line: &str) {
 fn prints_one_line() {
     watch::set(Arc::new(Lines {
         runs: Mutex::default(),
-        print,
+        print: Box::new(print),
     }));
     let mut each = watch::watched("chatcmpl-1", "/v1/chat/completions", "m", 3, |_step| true);
     each(Step::Token {
