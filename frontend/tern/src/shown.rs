@@ -203,22 +203,44 @@ fn kernels_view<M>(v: &Value) -> ui::Col<M> {
     col = col.child(ui::text(note).tone(Tone::Muted));
     if let Some(kernels) = v.get("kernels").and_then(Value::as_array) {
         col = col.child(kernels_table(kernels));
-        for kernel in kernels {
-            if let Some(error) = kernel.get("error").and_then(|e| e.as_str()) {
-                let entry = kernel
-                    .get("entry")
-                    .expect("kernel.entry")
-                    .as_str()
-                    .expect("kernel.entry is a string");
-                let err_card = ui::card()
-                    .head(entry.to_owned())
-                    .child(ui::code(error.to_owned()))
-                    .tone(Tone::Error);
-                col = col.child(err_card);
+        for (error, entries) in failures(kernels) {
+            let head = match entries.as_slice() {
+                [entry] => (*entry).to_owned(),
+                _ => format!("{} kernels", entries.len()),
+            };
+            let mut card = ui::card().head(head).tone(Tone::Error);
+            if entries.len() > 1 {
+                card = card.meta(names(&entries));
             }
+            col = col.child(card.child(ui::code(error.to_owned())));
         }
     }
     col
+}
+
+/// Failed kernels grouped by error, in first-seen order.
+fn failures(kernels: &[Value]) -> Vec<(&str, Vec<&str>)> {
+    let mut out: Vec<(&str, Vec<&str>)> = Vec::new();
+    for kernel in kernels {
+        let Some(error) = kernel.get("error").and_then(Value::as_str) else {
+            continue;
+        };
+        let entry = kernel["entry"].as_str().expect("kernel.entry is a string");
+        match out.iter_mut().find(|(e, _)| *e == error) {
+            Some((_, entries)) => entries.push(entry),
+            None => out.push((error, vec![entry])),
+        }
+    }
+    out
+}
+
+/// Up to three names, then a count of the rest.
+fn names(entries: &[&str]) -> String {
+    match entries {
+        [a, b, c] => format!("{a}, {b}, {c}"),
+        [a, b, rest @ ..] if !rest.is_empty() => format!("{a}, {b} and {} more", rest.len()),
+        _ => entries.join(", "),
+    }
 }
 
 fn kernels_table<M>(kernels: &[Value]) -> Node<M> {

@@ -55,3 +55,13 @@ fn boot_tiles() {
     }
     assert!(shown.contains("download"), "{shown}");
 }
+
+#[test]
+fn same_errors_fold() {
+    let kernel =
+        |entry: &str| json!({"entry": entry, "rule": "r", "kind": "k", "error": "no CUDA"});
+    let report = json!({"arch": "sm_120a", "total": 3, "failed": 3, "kernels": [kernel("a"), kernel("b"), kernel("c")]});
+    let shown = text(&Shown::Kernels(&report));
+    assert_eq!(shown.matches("no CUDA").count(), 1, "{shown}");
+    assert!(shown.contains("3 kernels"), "{shown}");
+}
