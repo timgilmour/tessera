@@ -12,7 +12,7 @@ use tern_sdk::{Node, spans};
 pub(crate) fn view(block: &Block, now: Duration) -> Node<Msg> {
     match block {
         Block::Steps(steps) => steps.view(now),
-        Block::Answer(text) => ui::md(text.as_str()).into(),
+        Block::Answer { text, live } => ui::md(text.as_str()).stream(*live).into(),
         Block::Records(records) => records_view(records),
         Block::File { path, blob } => file_view(path, blob.as_ref()).into(),
         Block::Note(text) => note_view(text).into(),
@@ -28,7 +28,10 @@ pub(crate) fn view(block: &Block, now: Duration) -> Node<Msg> {
 /// The node for one chat block. Answers are messages.
 pub(crate) fn chat(block: &Block, now: Duration) -> Node<Msg> {
     match block {
-        Block::Answer(text) => ui::message().child(ui::md(text.as_str())).into(),
+        Block::Answer { text, live } => {
+            let md = ui::md(text.as_str()).stream(*live);
+            ui::message().child(md).into()
+        }
         other => view(other, now),
     }
 }

@@ -121,6 +121,10 @@ impl Sink for Tern {
         self.0.wait(|s| s.answer())
     }
 
+    fn model(&mut self, name: &str) {
+        self.0.change(|s, _| s.model = Some(name.into()));
+    }
+
     fn turn(&mut self) -> Option<String> {
         self.0.change(|s, _| s.begin_turn());
         self.0.wait(|s| s.take_turn()).flatten()

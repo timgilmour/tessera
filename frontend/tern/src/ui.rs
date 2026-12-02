@@ -77,6 +77,9 @@ fn read_and_blob(session: &mut Session<Msg>, path: &Path, mime: &str) -> Result<
     session.blob(bytes, Some(mime)).map_err(|_| ())
 }
 
+/// The chat composer's look: Tern draws the rest.
+const CHAT_CSS: &str = include_str!("chat.css");
+
 /// Opens or closes the chat surface, focusing its editor.
 fn chat_surface(
     session: &mut Session<Msg>,
@@ -89,14 +92,20 @@ fn chat_surface(
             let sf = session.open(
                 SurfaceOptions::inline()
                     .title("tesserax chat")
+                    .chat(true)
                     .font(Font::Sans),
             )?;
+            session.stylesheet(sf, "chat", Some(CHAT_CSS))?;
             session.render(sf, shared.lock().chat_view(shared.now()))?;
             session.focus(sf, Some(EDITOR))?;
+            // Push the title, then name the folded caption.
+            let title = format!("\x1b[22;0t\x1b]0;Chat with {}\x07", shared.lock().model());
+            session.write_raw(title.as_bytes())?;
             open.chat = Some(sf);
         }
         (false, Some(sf)) => {
             session.close_surface(sf, false)?;
+            session.write_raw(b"\x1b[23;0t")?;
             open.chat = None;
         }
         _ => {}
