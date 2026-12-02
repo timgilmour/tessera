@@ -129,7 +129,9 @@ fn scatter_int4(
     accepts = scatter_accepts,
     emits = scatter_emits,
     source = scatter_source,
+    source_key = crate::load_key((self.kept.name(), self.input.name(), self.output.name(), self.wide, self.shift())),
     launches = scatter_launches,
+    shape = scatter_shape(self),
 )]
 pub(crate) struct Scatter {
     pub rows: usize,
@@ -218,6 +220,17 @@ fn scatter_source(k: &Scatter) -> Source {
         (a, b) => format!("plan_scatter{suffix}_{}_{a}_{b}", k.kept.name()),
     };
     Source::named(body, entry)
+}
+
+fn scatter_shape(k: &Scatter) -> Shape {
+    if k.output.name() == "int4" {
+        return Shape::Line(k.rows * 16);
+    }
+    Shape::Line(if k.wide {
+        k.rows * (k.width / 4)
+    } else {
+        k.rows * k.width
+    })
 }
 
 fn scatter_launches(k: &Scatter, step: &Step) -> Vec<Launch> {
