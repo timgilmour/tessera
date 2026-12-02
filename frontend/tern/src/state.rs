@@ -10,6 +10,9 @@ use tern_sdk::{Input, Node, View, nodes};
 use tessera_engine::progress::Event;
 use tessera_tasks::task::Value;
 
+/// The chat editor's node id: `dock`, `composer`, `ed` keys.
+pub(crate) const EDITOR: &str = "dock.composer.ed";
+
 /// One part of the transcript.
 pub(crate) enum Block {
     Steps(Steps),
@@ -362,12 +365,20 @@ impl State {
             .cursor(self.compose.cursor_utf16())
             .placeholder("Message (Enter sends, Esc ends)")
             .on_focus(Msg::Focus);
-        let mut status = ui::status().key("bar").child(ui::seg("tesserax chat"));
+        let mut status = ui::status()
+            .key("bar")
+            .prop("composerPart", "bar")
+            .child(ui::seg("tesserax chat"));
         if let Some(pace) = &self.pace {
             status = status.child(self.pace_seg(pace, now));
         }
         let status = status.child(ui::seg(turns(self.turns)).side(Side::Right));
-        View::new().main(main).dock(nodes![editor, status])
+        // Tern folds a marked composer while the pane is unfocused.
+        let composer = ui::col()
+            .key("composer")
+            .prop("composerPart", "composer")
+            .children(nodes![editor, status]);
+        View::new().main(main).dock(nodes![composer])
     }
 
     /// The answer's tokens and speed: live while it streams.

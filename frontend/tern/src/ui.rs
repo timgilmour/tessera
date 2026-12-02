@@ -7,7 +7,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 use tern_sdk::{Error, Font, Options, Session, Surface, SurfaceOptions};
 
-use crate::state::{Mode, State};
+use crate::state::{EDITOR, Mode, State};
 use crate::{Msg, SHARED, Shared};
 
 /// The open surfaces.
@@ -92,7 +92,7 @@ fn chat_surface(
                     .font(Font::Sans),
             )?;
             session.render(sf, shared.lock().chat_view(shared.now()))?;
-            session.focus(sf, Some("dock.ed"))?;
+            session.focus(sf, Some(EDITOR))?;
             open.chat = Some(sf);
         }
         (false, Some(sf)) => {
@@ -116,7 +116,7 @@ fn body(
     }
     let refocus = std::mem::take(&mut shared.lock().refocus);
     if refocus && let Some(sf) = open.chat {
-        session.focus(sf, Some("dock.ed"))?;
+        session.focus(sf, Some(EDITOR))?;
     }
     if open.flow.is_none() && !shared.lock().is_empty() {
         open.flow = Some(open_flow(session)?);
