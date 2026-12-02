@@ -112,7 +112,7 @@ fn plan_view<M>(v: &Value) -> ui::Col<M> {
         let value = if fits { "yes" } else { "no" };
         items.push(ui::StatItem::new("Fits", value).tone(tone));
     }
-    ui::col().child(ui::stats(items))
+    ui::col().gap("lg").child(ui::stats(items))
 }
 
 fn boot_view<M>(boot: &Value) -> ui::Col<M> {
@@ -129,7 +129,7 @@ fn boot_view<M>(boot: &Value) -> ui::Col<M> {
     if let Some(used) = num(boot.get("peak_device_used")) {
         items.push(ui::StatItem::new("Peak device", gbytes(used)));
     }
-    let mut col = ui::col().child(ui::stats(items));
+    let mut col = ui::col().gap("lg").child(ui::stats(items));
     if let Some(phases) = boot.get("phases").and_then(Value::as_array) {
         col = col.child(phases_table(phases));
     }
@@ -182,7 +182,7 @@ fn kernels_view<M>(v: &Value) -> ui::Col<M> {
         };
         items.push(stat);
     }
-    let mut col = ui::col().child(ui::stats(items));
+    let mut col = ui::col().gap("lg").child(ui::stats(items));
     let arch = v
         .get("arch")
         .expect("arch")
@@ -234,7 +234,7 @@ fn failures(kernels: &[Value]) -> Vec<(&str, Vec<&str>)> {
     out
 }
 
-/// Up to three names, then a count of the rest.
+/// Three names or fewer, else two and a count.
 fn names(entries: &[&str]) -> String {
     match entries {
         [a, b, c] => format!("{a}, {b}, {c}"),
@@ -248,17 +248,15 @@ fn kernels_table<M>(kernels: &[Value]) -> Node<M> {
     table = table.col(Column::new("kernel", "Kernel").grow(1.0));
     table = table.col(Column::new("rule", "Rule"));
     table = table.col(Column::new("kind", "Kind"));
-    table = table.col(Column::new("regs", "Regs").align(TextAlign::End).mono(true));
-    table = table.col(
-        Column::new("smem", "Shared")
-            .align(TextAlign::End)
-            .mono(true),
-    );
-    table = table.col(
-        Column::new("spill", "Spill")
-            .align(TextAlign::End)
-            .mono(true),
-    );
+    // Compile stats exist only where the kernels built.
+    let built = kernels
+        .iter()
+        .any(|k| k.get("stats").is_some_and(|s| !s.is_null()));
+    if built {
+        for (id, head) in [("regs", "Regs"), ("smem", "Shared"), ("spill", "Spill")] {
+            table = table.col(Column::new(id, head).align(TextAlign::End).mono(true));
+        }
+    }
     for (i, kernel) in kernels.iter().enumerate() {
         let entry = kernel
             .get("entry")
