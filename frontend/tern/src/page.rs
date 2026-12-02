@@ -130,8 +130,11 @@ impl Page {
         }
     }
 
-    /// Takes a token total sampled at `now`.
+    /// Takes a token total at `now`, once a second.
     pub(crate) fn sample(&mut self, now: Duration, tokens: u64) {
+        if now.saturating_sub(self.samples[1].0) < Duration::from_secs(1) {
+            return;
+        }
         self.samples[0] = self.samples[1];
         self.samples[1] = (now, tokens);
     }
