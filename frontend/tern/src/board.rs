@@ -240,12 +240,16 @@ fn state_look(phase: Phase) -> (&'static str, Tone) {
     }
 }
 
-/// Tokens per second since first token.
+/// Tokens per second from first token to end, or now.
 fn speed_of(run: &Run) -> f64 {
     let Some(first) = run.first() else {
         return 0.0;
     };
-    let since = first.elapsed().as_secs_f64();
+    let since = match run.end() {
+        Some((end, _)) => end.duration_since(first),
+        None => first.elapsed(),
+    };
+    let since = since.as_secs_f64();
     if since <= 0.0 {
         return 0.0;
     }
