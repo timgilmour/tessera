@@ -109,27 +109,24 @@ impl BridgeConfig {
     }
 }
 
+fn read_markov_key<T: serde::de::DeserializeOwned>(k: &mut Keys, name: &str, def: T) -> T {
+    k.or(
+        &[
+            format!("dflash_config.{name}"),
+            format!("dspark_config.{name}"),
+            name.into(),
+        ],
+        def,
+    )
+}
+
 impl MarkovConfig {
     fn read(k: &mut Keys) -> Option<Self> {
-        let rank: u64 = k.or(
-            &[
-                "dflash_config.markov_rank",
-                "dspark_config.markov_rank",
-                "markov_rank",
-            ],
-            0,
-        );
+        let rank: u64 = read_markov_key(k, "markov_rank", 0);
         if rank == 0 {
             return None;
         }
-        let kind = k.or::<Option<String>>(
-            &[
-                "dflash_config.markov_head_type",
-                "dspark_config.markov_head_type",
-                "markov_head_type",
-            ],
-            None,
-        );
+        let kind: Option<String> = read_markov_key(k, "markov_head_type", None);
         if let Some(kind) = kind.as_deref()
             && !kind.eq_ignore_ascii_case("vanilla")
         {
@@ -138,22 +135,8 @@ impl MarkovConfig {
                 format!("unsupported markov_head_type `{kind}`"),
             );
         }
-        let enable_conf: bool = k.or(
-            &[
-                "dflash_config.enable_confidence_head",
-                "dspark_config.enable_confidence_head",
-                "enable_confidence_head",
-            ],
-            false,
-        );
-        let with_markov: bool = k.or(
-            &[
-                "dflash_config.confidence_head_with_markov",
-                "dspark_config.confidence_head_with_markov",
-                "confidence_head_with_markov",
-            ],
-            true,
-        );
+        let enable_conf: bool = read_markov_key(k, "enable_confidence_head", false);
+        let with_markov: bool = read_markov_key(k, "confidence_head_with_markov", true);
         Some(Self {
             rank,
             confidence: enable_conf.then_some(with_markov),
@@ -302,14 +285,7 @@ impl Config {
         let shared_tap_gauge: bool = k.or(&["dflash_config.shared_tap_gauge"], false);
         let bridge = BridgeConfig::read(k, eps);
         let markov = MarkovConfig::read(k);
-        let sample_from_anchor: bool = k.or(
-            &[
-                "dflash_config.sample_from_anchor",
-                "dspark_config.sample_from_anchor",
-                "sample_from_anchor",
-            ],
-            markov.is_some(),
-        );
+        let sample_from_anchor: bool = read_markov_key(k, "sample_from_anchor", markov.is_some());
         let min_block = if sample_from_anchor { 1 } else { 2 };
         if block_size < min_block {
             k.misfit(

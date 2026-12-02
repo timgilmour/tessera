@@ -18,6 +18,7 @@ pub(crate) struct VisionCodec {
     pub kind: &'static str,
     pub model_name: &'static str,
     pub image_marks: Option<(&'static str, &'static str)>,
+    pub prepend_visual: bool,
     pub encode: fn(&VisionTower, &[Vec<u8>]) -> Result<EncodedBatch, Error>,
 }
 
@@ -51,6 +52,8 @@ pub struct VisionTower {
     codec: &'static VisionCodec,
     jobs: Mutex<mpsc::Sender<VisJob>>,
     newline: Option<Vec<f32>>,
+    pub(crate) pos_embed: Option<Vec<f32>>,
+    pub(crate) max_hw: [usize; 2],
     pub(crate) pos_grid: usize,
     pub(crate) min_pixels: usize,
     pub(crate) max_pixels: usize,
@@ -65,13 +68,15 @@ impl VisionTower {
             .iter()
             .find(|c| c.kind == vis.kind)
             .ok_or_else(|| format!("unknown vision kind `{}`", vis.kind))?;
+        let max_hw = DecoderVision::parse_image_hw(&vis.json);
         let pos_grid = vis.pos_grid;
         let min_pixels = vis.min_pixels;
         let max_pixels = vis.max_pixels;
         let image_token = vis.image_token;
         let max_merged = vis.max_merged;
         let (tx, rx) = mpsc::channel::<VisJob>();
-        let (ready_tx, ready_rx) = mpsc::channel::<Result<Option<Vec<f32>>, String>>();
+        let (ready_tx, ready_rx) =
+            mpsc::channel::<Result<(Option<Vec<f32>>, Option<Vec<f32>>), String>>();
         std::thread::Builder::new()
             .name("tessera-vision".into())
             .spawn(move || {
@@ -94,7 +99,7 @@ impl VisionTower {
                     &Progress::default(),
                 ) {
                     Ok(m) => {
-                        let _ = ready_tx.send(Ok(loaded.newline));
+                        let _ = ready_tx.send(Ok((loaded.newline, loaded.pos_embed)));
                         m
                     }
                     Err(e) => {
@@ -108,15 +113,16 @@ impl VisionTower {
                         .run(&inputs)
                         .map_err(|e| e.to_string())
                         .and_then(|out| {
-                            out[0]
-                                .floats()
-                                .map(|s| s.to_vec())
-                                .map_err(|e| e.to_string())
+                            let mut all = Vec::new();
+                            for t in &out {
+                                all.extend_from_slice(t.floats().map_err(|e| e.to_string())?);
+                            }
+                            Ok(all)
                         });
                     let _ = reply.send(res);
                 }
             })?;
-        let newline = ready_rx
+        let (newline, pos_embed) = ready_rx
             .recv()
             .map_err(|_| "vision worker exited before loading")?
             .map_err(Error::from)?;
@@ -124,6 +130,8 @@ impl VisionTower {
             codec,
             jobs: Mutex::new(tx),
             newline,
+            pos_embed,
+            max_hw,
             pos_grid,
             min_pixels,
             max_pixels,
@@ -142,7 +150,7 @@ impl VisionTower {
         self.codec.image_marks
     }
 
-    fn run_batch(&self, make_inputs: MakeInputs) -> Result<Vec<f32>, Error> {
+    pub(crate) fn run_batch(&self, make_inputs: MakeInputs) -> Result<Vec<f32>, Error> {
         let (tx, rx) = mpsc::channel();
         self.jobs
             .lock()
@@ -161,6 +169,35 @@ impl VisionTower {
         raw_images: &[Vec<u8>],
     ) -> Result<(Vec<u32>, VisualPrompt), Error> {
         let (all_embeds, hidden, raw_spans) = (self.codec.encode)(self, raw_images)?;
+        if self.codec.prepend_visual {
+            let total = raw_spans.first().map_or(0, |s| s.0 as usize);
+            let text: Vec<u32> = prompt
+                .into_iter()
+                .filter(|&id| id != self.image_token)
+                .collect();
+            let mut expanded = Vec::with_capacity(total + text.len());
+            expanded.resize(total, self.image_token);
+            expanded.extend_from_slice(&text);
+            let spans = raw_spans
+                .into_iter()
+                .map(|(len, embed_off, grid_h, grid_w, row_stride)| VisualSpan {
+                    pos: 0,
+                    len,
+                    embed_off,
+                    grid_h,
+                    grid_w,
+                    row_stride,
+                })
+                .collect();
+            return Ok((
+                expanded,
+                VisualPrompt {
+                    embeddings: all_embeds,
+                    hidden,
+                    spans,
+                },
+            ));
+        }
         expand_prompt(prompt, self.image_token, raw_spans, all_embeds, hidden)
     }
 
@@ -412,5 +449,6 @@ codec!(VisionCodec {
     kind: "hy4",
     model_name: "hy4",
     image_marks: None,
+    prepend_visual: false,
     encode: encode_hy4,
 });

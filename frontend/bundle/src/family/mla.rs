@@ -489,6 +489,7 @@ pub(crate) fn load_vision(
         weights,
         pins,
         newline: Some(newline),
+        pos_embed: None,
     })
 }
 

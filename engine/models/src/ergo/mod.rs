@@ -190,7 +190,6 @@ impl Config {
         Self {
             stack: Stack::sized([64, 64, 4, 4, 16, 64], 4, 16),
             kv_heads: 2,
-            dense_layers: 1,
             dense_ffn: 128,
             shared_ffn: 64,
             experts: 8,
@@ -198,10 +197,9 @@ impl Config {
             route_scale: 2.0_f32.sqrt(),
             window: 4,
             full_layers: vec![false, false, false, true],
-            global_scale: None,
             rope_theta: 1e4,
             eps: 1e-6,
-            tied: false,
+            ..Self::ergo(4, 16)
         }
     }
 

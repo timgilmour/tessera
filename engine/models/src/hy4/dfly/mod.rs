@@ -3,14 +3,14 @@
 use crate::dflash_shard::shard_topk;
 use crate::hy4::Config as TargetConfig;
 use crate::keys::{At, Keys};
-use crate::shared::{NOPE, ROPE, Swiglu, join_rows, part};
+use crate::shared::{NOPE, ROPE, Swiglu, join_rows, part, port};
 use tessera_graph::{
     Graph, MoeShard, Parts, Placement, Sharded, Shares, VerifyError, shard_mode, verify,
 };
 use tessera_trace::DimName::*;
 use tessera_trace::{
     Act, Composite, DType, Dim, DimExpr, DimName, Embed, EntryKind, Kept, Linear, Mask, Model,
-    Norm, Pairs, PathSeg, Port, Role, Shape, Tensor, TensorType, Vector, Weights, each,
+    Norm, Pairs, PathSeg, Role, Shape, Tensor, TensorType, Vector, Weights,
 };
 
 const Q_LORA: DimName = DimName::named("QLora");
@@ -159,57 +159,40 @@ impl Weights for DflyLayer {
     }
 }
 
+#[derive(Weights)]
 struct DflyWeights {
+    #[shape(Vocab, Hidden)]
     embed: Embed,
+    #[shape(Hidden)]
     mtp_enorm: Norm,
+    #[shape(Hidden)]
     mtp_hnorm: Norm,
+    #[shape(Hidden * 2u64, Hidden)]
     mtp_eh_proj: Linear,
+    #[shape(Hidden)]
     mtp_gate: Vector,
+    #[shape(Layers)]
     layers: Vec<DflyLayer>,
+    #[shape(Hidden)]
     final_norm: Norm,
+    #[shape(Hidden)]
     hc_hidden_norm: Norm,
+    #[shape(Hidden)]
     hc_embed_norm: Norm,
+    #[shape(Hidden * 2u64, HC_FFN)]
     hc_gate: Linear,
+    #[shape(Hidden * 2u64, HC_FFN)]
     hc_up: Linear,
+    #[shape(HC_FFN, Hidden)]
     hc_down: Linear,
+    #[shape(Hidden, Vocab)]
     head: Linear,
-}
-
-impl DflyWeights {
-    fn declare(m: &Model) -> Self {
-        let mut p = Vec::new();
-        let hid: DimExpr = Hidden.into();
-        let hid2: DimExpr = Hidden * 2u64;
-        let hc: DimExpr = HC_FFN.into();
-        Self {
-            embed: part(m, &mut p, "embed", &[Vocab.into(), hid.clone()]),
-            mtp_enorm: part(m, &mut p, "mtp_enorm", std::slice::from_ref(&hid)),
-            mtp_hnorm: part(m, &mut p, "mtp_hnorm", std::slice::from_ref(&hid)),
-            mtp_eh_proj: part(m, &mut p, "mtp_eh_proj", &[hid2.clone(), hid.clone()]),
-            mtp_gate: part(m, &mut p, "mtp_gate", std::slice::from_ref(&hid)),
-            layers: each(m, "layers", Layers, |_| Vec::new()),
-            final_norm: part(m, &mut p, "final_norm", std::slice::from_ref(&hid)),
-            hc_hidden_norm: part(m, &mut p, "hc_hidden_norm", std::slice::from_ref(&hid)),
-            hc_embed_norm: part(m, &mut p, "hc_embed_norm", std::slice::from_ref(&hid)),
-            hc_gate: part(m, &mut p, "hc_gate", &[hid2.clone(), hc.clone()]),
-            hc_up: part(m, &mut p, "hc_up", &[hid2, hc.clone()]),
-            hc_down: part(m, &mut p, "hc_down", &[hc, hid.clone()]),
-            head: part(m, &mut p, "head", &[hid, Vocab.into()]),
-        }
-    }
-}
-
-fn port(role: Role, shape: Vec<DimExpr>, dt: DType) -> Port {
-    Port {
-        role,
-        ty: TensorType::new(Shape(shape), dt),
-    }
 }
 
 /// Builds the DFly2 commit-and-draft step graph producing `draft_k` tokens.
 pub fn stepper(c: &DflyConfig) -> Graph {
     let m = Model::new(c.dims());
-    let w = DflyWeights::declare(&m);
+    let w: DflyWeights = tessera_trace::declare(&m);
     let kv_rows: DimExpr = DimExpr::Dim(Rows) + DimExpr::Dim(BLOCK);
     let [
         block_tokens,
