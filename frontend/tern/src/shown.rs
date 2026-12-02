@@ -1,6 +1,7 @@
 //! The views of `Shown` results.
 
 use serde_json::Value;
+use std::path::PathBuf;
 use tern_sdk::Node;
 use tern_sdk::spans;
 use tern_sdk::ui::{self, Column, TableRow, TextAlign, TextCell, Token, Tone, Truncate};
@@ -14,7 +15,20 @@ pub(crate) fn view<M>(shown: &Shown<'_>) -> Node<M> {
         Shown::Markdown(text) => ui::md(text.to_string()).into(),
         Shown::Hosts(rows) => hosts_view(rows),
         Shown::Failed(message, hint) => failed_view(message, hint.as_deref()).into(),
+        Shown::Paths(paths) => paths_view(paths),
     }
+}
+
+/// One path a row. A builtin recipe has no path.
+fn paths_view<M>(paths: &[(String, PathBuf)]) -> Node<M> {
+    let mut kv = ui::kv();
+    for (key, dir) in paths {
+        if !dir.as_os_str().is_empty() {
+            let path = ui::span(dir.display().to_string()).style(Token::Path);
+            kv = kv.item(key.as_str(), path);
+        }
+    }
+    kv.into()
 }
 
 fn gbytes(n: u64) -> String {

@@ -123,6 +123,8 @@ pub enum Shown<'a> {
     Markdown(&'a str),
     /// One object for each `teleport` host.
     Hosts(&'a [Value]),
+    /// Named paths, one a line: `fetch`.
+    Paths(&'a [(String, PathBuf)]),
     /// A failure, and a hint.
     Failed(&'a str, Option<&'a str>),
 }
