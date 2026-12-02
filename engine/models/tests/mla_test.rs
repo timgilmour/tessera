@@ -128,49 +128,28 @@ fn multimodal_splices_visual() {
         ],
     )
     .unwrap();
-    let zeros = Tensor::f32(vec![1, ctx, hidden], vec![0.0; ctx * hidden]);
-    let ones = Tensor::f32(vec![1, ctx, 1], vec![1.0; ctx]);
-    let same = run(
-        &fwd,
-        &ws,
-        0,
-        &[
-            Tensor::u32(vec![1, ctx], vec![1, 2, 3, 4]),
-            Tensor::u32(vec![1, ctx], pos.clone()),
-            zeros,
-            ones,
-        ],
-    )
-    .unwrap();
+    let run_fwd = |t: Vec<u32>, v: Vec<f32>, m: Vec<f32>| {
+        run(
+            &fwd,
+            &ws,
+            0,
+            &[
+                Tensor::u32(vec![1, ctx], t),
+                Tensor::u32(vec![1, ctx], pos.clone()),
+                Tensor::f32(vec![1, ctx, hidden], v),
+                Tensor::f32(vec![1, ctx, 1], m),
+            ],
+        )
+        .unwrap()
+    };
+    let same = run_fwd(vec![1, 2, 3, 4], vec![0.0; ctx * hidden], vec![1.0; ctx]);
     assert_eq!(same[0].floats().unwrap(), base[0].floats().unwrap());
 
     let mut vis = vec![0.0f32; ctx * hidden];
     vis[hidden..2 * hidden].fill(1.5);
     let mask = vec![1.0f32, 0.0, 1.0, 1.0];
-    let a = run(
-        &fwd,
-        &ws,
-        0,
-        &[
-            Tensor::u32(vec![1, ctx], vec![1, 2, 3, 4]),
-            Tensor::u32(vec![1, ctx], pos.clone()),
-            Tensor::f32(vec![1, ctx, hidden], vis.clone()),
-            Tensor::f32(vec![1, ctx, 1], mask.clone()),
-        ],
-    )
-    .unwrap();
-    let b = run(
-        &fwd,
-        &ws,
-        0,
-        &[
-            Tensor::u32(vec![1, ctx], vec![1, 9, 3, 4]),
-            Tensor::u32(vec![1, ctx], pos.clone()),
-            Tensor::f32(vec![1, ctx, hidden], vis.clone()),
-            Tensor::f32(vec![1, ctx, 1], mask.clone()),
-        ],
-    )
-    .unwrap();
+    let a = run_fwd(vec![1, 2, 3, 4], vis.clone(), mask.clone());
+    let b = run_fwd(vec![1, 9, 3, 4], vis.clone(), mask.clone());
     assert_eq!(a[0].floats().unwrap(), b[0].floats().unwrap());
     assert_ne!(a[0].floats().unwrap(), base[0].floats().unwrap());
 
@@ -205,29 +184,25 @@ fn dfly_shards() {
 
     let target = Hy4Config::hy4_small();
     let empty = [Offered::parse("config.json", "{}").unwrap()];
-    let mut keys = Keys::new(&empty);
-    assert!(DflyConfig::read(&mut keys, &target, 3).is_none());
+    assert!(DflyConfig::read(&mut Keys::new(&empty), &target, 3).is_none());
 
-    let json = r#"{
-        "dfly_num_hidden_layers": 2,
-        "dfly_target_kv_layers": [25, 29],
-        "dfly_mask_token_id": 120009,
-        "dfly_intermediate_size": 64
-    }"#;
+    let json = r#"{"dfly_num_hidden_layers":2,"dfly_target_kv_layers":[25,29],"dfly_mask_token_id":120009,"dfly_intermediate_size":64}"#;
     let offered = [Offered::parse("config.json", json).unwrap()];
-    let mut keys = Keys::new(&offered);
-    let parsed = DflyConfig::read(&mut keys, &target, 3).expect("dfly config");
-    assert_eq!(parsed.layers, 2);
-    assert_eq!(parsed.target_kv_layers, vec![25, 29]);
-    assert_eq!(parsed.mask_token, 120_009);
-    assert_eq!(parsed.intermediate, 64);
+    let p = DflyConfig::read(&mut Keys::new(&offered), &target, 3).expect("dfly config");
+    assert_eq!(
+        (
+            p.layers,
+            &p.target_kv_layers[..],
+            p.mask_token,
+            p.intermediate
+        ),
+        (2, &[25, 29][..], 120_009, 64)
+    );
 
-    let c = DflyConfig::small();
-    let g = stepper(&c);
-    verify(&g).expect("dfly stepper verifies");
-    let parts = Parts::even(2);
-    let sharded = shard(&g, &parts, &|_, _, _, _| true, false).expect("dfly shards tp=2");
-    verify(&sharded.graph).expect("sharded dfly verifies");
+    let g = stepper(&DflyConfig::small());
+    verify(&g).unwrap();
+    let sharded = shard(&g, &Parts::even(2), &|_, _, _, _| true, false).unwrap();
+    verify(&sharded.graph).unwrap();
 }
 
 #[test]
@@ -250,20 +225,19 @@ fn glm53_tp3_ragged() {
         eps: 1e-5,
         multimodal: false,
     };
-    let g = stepper::<RotatedMoe>(&cfg);
     let parts = Parts::even(3);
     let trellis = |_: u32, shape: &[usize], axis: usize, count: usize| {
         shape.len() < 2 || (shape.len() == 3 && axis == 0) || count.is_multiple_of(128)
     };
-    let sharded = shard_mode(&g, &parts, &trellis, MoeShard::Tp).expect("glm53 tp=3");
-    verify(&sharded.graph).expect("glm53 tp=3 verifies");
+    let sharded = shard_mode(&stepper::<RotatedMoe>(&cfg), &parts, &trellis, MoeShard::Tp).unwrap();
+    verify(&sharded.graph).unwrap();
     let counts = |name: &str| {
         let w = sharded
             .graph
             .weights
             .iter()
             .find(|w| PathSeg::dotted(&w.path) == name)
-            .unwrap_or_else(|| panic!("missing {name}"));
+            .unwrap();
         let Placement::Split { axis, groups } = w.ty.placement else {
             panic!("{name} stayed {:?}", w.ty.placement);
         };
@@ -272,12 +246,16 @@ fn glm53_tp3_ragged() {
             .unwrap() as usize;
         parts.split_counts(whole, groups).unwrap()
     };
-    assert_eq!(counts("attn.0.q_b"), vec![5120, 5632, 5632]);
-    assert_eq!(counts("attn.0.kv_b"), vec![8960, 9856, 9856]);
-    assert_eq!(counts("attn.0.o"), vec![5120, 5632, 5632]);
-    assert_eq!(counts("dense.0.gate"), vec![4096, 4096, 4096]);
-    assert_eq!(counts("moe.0.gate"), vec![640, 640, 768]);
-    assert_eq!(counts("moe.0.down"), vec![640, 640, 768]);
-    assert_eq!(counts("moe.0.shared.gate"), vec![640, 640, 768]);
-    assert_eq!(counts("head"), vec![51584, 51584, 51712]);
+    for (name, want) in [
+        ("attn.0.q_b", [5120, 5632, 5632]),
+        ("attn.0.kv_b", [8960, 9856, 9856]),
+        ("attn.0.o", [5120, 5632, 5632]),
+        ("dense.0.gate", [4096, 4096, 4096]),
+        ("moe.0.gate", [640, 640, 768]),
+        ("moe.0.down", [640, 640, 768]),
+        ("moe.0.shared.gate", [640, 640, 768]),
+        ("head", [51584, 51584, 51712]),
+    ] {
+        assert_eq!(counts(name), want);
+    }
 }

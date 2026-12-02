@@ -2,7 +2,7 @@
 
 use super::generate::{
     VISION_PATH, apply_host_tier, attach_kv, chat, check_lowering, config_with_vision, guides,
-    lowering, open_vision, ready_ranks, repack_target, user_rules, wants_paged,
+    lowering, open_towers, ready_ranks, repack_target, user_rules, wants_paged,
 };
 use super::intake::Feed;
 use super::tune::{Asked, Served, Tuner};
@@ -204,7 +204,7 @@ pub(super) fn front(
         None => Steer::Guided(guides(load, engine, &target.tokenizer, &target.stop)?),
     };
     let chat = chat(target.chat.as_ref())?;
-    let vision = open_vision(load.options, target.vision, settings)?;
+    let (vision, audio) = open_towers(load.options, target.vision, target.audio, settings)?;
     Ok(Generate {
         tokenizer: target.tokenizer,
         template: chat.template,
@@ -213,6 +213,7 @@ pub(super) fn front(
         steer,
         sampling: true,
         vision,
+        audio,
     })
 }
 
