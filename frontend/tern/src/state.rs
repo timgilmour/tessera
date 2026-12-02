@@ -5,7 +5,7 @@ use crate::steps::Steps;
 use crate::{Msg, blocks};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use tern_sdk::ui::{self, Side};
+use tern_sdk::ui::{self, Side, Tone};
 use tern_sdk::{Input, Node, View, nodes};
 use tessera_engine::progress::Event;
 use tessera_tasks::task::Value;
@@ -47,6 +47,25 @@ pub(crate) enum Mode {
     Chat,
 }
 
+/// One chat answer's pieces and when they came.
+struct Pace {
+    first: Duration,
+    last: Duration,
+    /// Pieces streamed. A piece is about one token.
+    pieces: usize,
+}
+
+impl Pace {
+    /// Pieces a second from the first piece to the last.
+    fn rate(&self) -> f64 {
+        let secs = self.last.saturating_sub(self.first).as_secs_f64();
+        match secs > 0.0 {
+            true => self.pieces as f64 / secs,
+            false => 0.0,
+        }
+    }
+}
+
 /// The transcript, and the flags the UI loop reads.
 #[derive(Default)]
 pub(crate) struct State {
@@ -72,6 +91,8 @@ pub(crate) struct State {
     typed: Option<Option<String>>,
     /// The editor asked for the keys back.
     pub(crate) refocus: bool,
+    /// The latest chat answer's pace.
+    pace: Option<Pace>,
 }
 
 impl State {
@@ -113,8 +134,17 @@ impl State {
         self.push(Block::Steps(steps), now);
     }
 
-    /// Answer text, as it comes.
+    /// Answer text, as it comes. Chat answers count pace.
     pub(crate) fn text(&mut self, piece: &str, now: Duration) {
+        if self.mode == Mode::Chat {
+            let pace = self.pace.get_or_insert(Pace {
+                first: now,
+                last: now,
+                pieces: 0,
+            });
+            pace.pieces += 1;
+            pace.last = now;
+        }
         if let Some(Block::Answer(text)) = self.last() {
             return text.push_str(piece);
         }
@@ -232,6 +262,7 @@ impl State {
                 self.turns += 1;
                 self.push(Block::User(line.clone()), now);
                 self.typed = Some(Some(line));
+                self.pace = None;
             }
             Typed::End => {
                 self.end_chat(now);
@@ -326,12 +357,28 @@ impl State {
             .cursor(self.compose.cursor_utf16())
             .placeholder("Message (Enter sends, Esc ends)")
             .on_focus(Msg::Focus);
-        let turns = ui::seg(format!("{} turns", self.turns)).side(Side::Right);
-        let status = ui::status()
-            .key("bar")
-            .child(ui::seg("tesserax chat"))
-            .child(turns);
+        let turns = match self.turns {
+            1 => "1 turn".to_owned(),
+            n => format!("{n} turns"),
+        };
+        let mut status = ui::status().key("bar").child(ui::seg("tesserax chat"));
+        if let Some(pace) = &self.pace {
+            status = status.child(self.pace_seg(pace, now));
+        }
+        let status = status.child(ui::seg(turns).side(Side::Right));
         View::new().main(main).dock(nodes![editor, status])
+    }
+
+    /// The answer's tokens and speed: live while it streams.
+    fn pace_seg(&self, pace: &Pace, now: Duration) -> ui::Seg<Msg> {
+        let rate = pace.rate();
+        let pieces = pace.pieces;
+        if self.compose.waiting {
+            return ui::seg(format!("{pieces} tokens · {rate:.1} tok/s")).tone(Tone::Muted);
+        }
+        let secs = now.saturating_sub(pace.first).as_secs_f64();
+        let text = format!("generating · {pieces} tokens · {rate:.1} tok/s · {secs:.1} s");
+        ui::seg(text).tone(Tone::Accent)
     }
 }
 
