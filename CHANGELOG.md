@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.5.0](https://github.com/kindlingai/tessera/compare/v0.4.21...v0.5.0) (2026-12-03)
+
+
+### Features
+
+* **graph:** support TP MoE sharding with post-down expert norm ([#1716](https://github.com/kindlingai/tessera/issues/1716)) ([c4ec2af](https://github.com/kindlingai/tessera/commit/c4ec2afcc49f76cb7cfc28d76869d66952f52963))
+
+
+### Bug Fixes
+
+* **device-linear:** accumulate CUDA fast_gemv_mxfp8 in f32 ([#1714](https://github.com/kindlingai/tessera/issues/1714)) ([e54c4c4](https://github.com/kindlingai/tessera/commit/e54c4c4e04abd3683ecfdb72beae1823fcbac510))
+* **serve:** accept reasoning and reasoning_content together ([#1707](https://github.com/kindlingai/tessera/issues/1707)) ([2766e8b](https://github.com/kindlingai/tessera/commit/2766e8b460960afdb9f5855e824edaca070c60c0))
+
+
+### Performance
+
+* **cuda-trellis:** specialize BOOK_MUL1 decode and grouped kernels ([#1715](https://github.com/kindlingai/tessera/issues/1715)) ([6537e74](https://github.com/kindlingai/tessera/commit/6537e74e649d898c36d2390fbb3b271e4e578d66))
+* **device-linear:** fix fast_gemv_mxfp8 shared op cost ([#1717](https://github.com/kindlingai/tessera/issues/1717)) ([e7ad2f6](https://github.com/kindlingai/tessera/commit/e7ad2f6ac284a67532abbce27ad71af5d282fbbc))
+* **rocm-linear:** decode small-M trellis weights directly via warp shuffle ([#1713](https://github.com/kindlingai/tessera/issues/1713)) ([1e6e34b](https://github.com/kindlingai/tessera/commit/1e6e34bc092fbf1aaa00b665a095e25b6ffbc3c7))
+* **rocm-linear:** fuse split-K reduction into small-M trellis MMA ([#1700](https://github.com/kindlingai/tessera/issues/1700)) ([8565f90](https://github.com/kindlingai/tessera/commit/8565f90be4c19323bc710010883ab2c4ed1b2d0e))
+* **rules:** fuse Ergo residual gate into one vectorized kernel ([#1723](https://github.com/kindlingai/tessera/issues/1723)) ([89041d7](https://github.com/kindlingai/tessera/commit/89041d7c0d51095fb257563a801df478fbd923cc))
+
+
+### Miscellaneous
+
+* release 0.5.0 ([e30a381](https://github.com/kindlingai/tessera/commit/e30a3815ac3a93149a9fe6d1612443283755d8f7))
+
 ## [0.4.21](https://github.com/kindlingai/tessera/compare/v0.4.20...v0.4.21) (2026-12-02)
 
 
