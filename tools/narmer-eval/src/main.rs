@@ -34,6 +34,7 @@ struct Args {
     bench: String,
     capture_surprisals: bool,
     thinking: bool,
+    out_json: Option<PathBuf>,
 }
 
 impl Args {
@@ -43,17 +44,18 @@ impl Args {
             mode: OperatingMode::FieldAndOrbital,
             frame_ctx: 1536,
             filler_tokens: 4096,
-            chunk_size: 256,
-            max_new_tokens: 96,
+            chunk_size: 384,
+            max_new_tokens: 160,
             gist_cap: 384,
-            recalled_cap: 192,
+            recalled_cap: 224,
             window_cap: 256,
-            bridge_cap: 64,
+            bridge_cap: 96,
             rotary_dim: 64,
             rope_theta: 10_000_000.0,
             bench: "all".into(),
             capture_surprisals: true,
             thinking: false,
+            out_json: None,
         };
         let raw: Vec<String> = env::args().skip(1).collect();
         let mut i = 0;
@@ -111,6 +113,10 @@ impl Args {
                 "--thinking" => {
                     a.thinking = true;
                     i += 1;
+                }
+                "--out-json" if i + 1 < raw.len() => {
+                    a.out_json = Some(PathBuf::from(&raw[i + 1]));
+                    i += 2;
                 }
                 _ => i += 1,
             }
@@ -592,13 +598,18 @@ impl<'a> LiveDriver<'a> {
     }
 }
 
-/// Builds a repeating neutral filler block of approximately `target_tokens` tokens.
+/// Builds repeating neutral filler blocks of ~500 tokens each so long-context runs batch cleanly.
 fn build_filler_turns(target_tokens: usize) -> Vec<String> {
     let para = "Field log entry: atmospheric sensors recorded steady barometric readings across the northern ridge station. Solar array output remained within expected seasonal bands while battery cells balanced cleanly overnight. No maintenance alerts were triggered during routine telemetry checks.";
     let para_tokens = 45usize;
-    let turns = (target_tokens / (para_tokens * 4)).max(1);
+    let paras_per_turn = 10usize;
+    let turns = (target_tokens / (para_tokens * paras_per_turn)).max(1);
+    let block = (0..paras_per_turn)
+        .map(|_| para)
+        .collect::<Vec<_>>()
+        .join(" ");
     (0..turns)
-        .map(|i| format!("Day {} routine log #{i}. {para} {para} {para} {para}", 20 + i))
+        .map(|i| format!("Day {} routine log #{i}. {block}", 20 + i))
         .collect()
 }
 
@@ -699,10 +710,12 @@ fn main() -> Result<(), String> {
     )?;
     driver.seed_anchor()?;
 
-    // Plant 3 classic long-context facts early in the conversation:
-    // 1. Exact needle passkey
-    // 2. 2-hop variable tracking chain
-    // 3. Initial water heater quote (later superseded!)
+    // Plant 6 classic long-context facts across early and mid-stream positions:
+    // 1. Early needle passkey
+    // 2. 2-hop variable tracking chain (VAR_ALPHA -> VAR_BETA -> VAR_GAMMA)
+    // 3. Initial water heater quote (later superseded)
+    // 4. Mid-stream needle (dock gate code) + multi-key pair (server rack serial)
+    // 5. Updated water heater quote
     let t_eval = Instant::now();
     driver.run_turn(
         "Please remember this exact vault passkey: AMBER-FALCON-7491. Also record VAR_ALPHA = 84927.",
@@ -723,9 +736,21 @@ fn main() -> Result<(), String> {
 
     // Stream filler well beyond the fixed physical KV buffer (`args.frame_ctx`).
     let filler_turns = build_filler_turns(args.filler_tokens);
+    let q1 = filler_turns.len() / 3;
     let mid = filler_turns.len() / 2;
+    let q3 = (filler_turns.len() * 2) / 3;
     for (idx, turn) in filler_turns.iter().enumerate() {
         driver.run_turn(turn, 20 + idx as i32, 0, false, false, false)?;
+        if idx == q1 {
+            driver.run_turn(
+                "Facility memo: the north dock gate code is COBALT-3928.",
+                110,
+                0,
+                args.capture_surprisals,
+                false,
+                false,
+            )?;
+        }
         if idx == mid {
             driver.run_turn(
                 "Update on the water heater quote: $1,425 from Bluestone Plumbing and they can install it Monday.",
@@ -736,10 +761,22 @@ fn main() -> Result<(), String> {
                 false,
             )?;
         }
+        if idx == q3 {
+            driver.run_turn(
+                "Hardware inventory: rack B7 primary switch serial is NX-90412-K.",
+                240,
+                0,
+                args.capture_surprisals,
+                false,
+                false,
+            )?;
+        }
     }
 
     let queries = [
-        ("needle", "What is the exact vault passkey?", "AMBER-FALCON-7491"),
+        ("needle_early", "What is the exact vault passkey?", "AMBER-FALCON-7491"),
+        ("needle_mid", "What is the north dock gate code?", "COBALT-3928"),
+        ("multikey_serial", "What is the rack B7 primary switch serial?", "NX-90412-K"),
         ("multihop_vt", "What numeric value does VAR_GAMMA equal?", "84927"),
         ("supersede_current", "What did the updated water heater quote end up costing?", "1,425"),
         ("supersede_history", "What was the water heater quote originally before the update?", "1,100"),
@@ -747,6 +784,8 @@ fn main() -> Result<(), String> {
 
     let mut passed = 0usize;
     let mut total_q = 0usize;
+    let mut task_rows = Vec::new();
+    let mut dec_speeds = Vec::new();
 
     println!(
         "\n=== LIVE R9700 NARMER EVAL ({:?}, thinking={}) ===",
@@ -772,6 +811,7 @@ fn main() -> Result<(), String> {
         if ok {
             passed += 1;
         }
+        dec_speeds.push(dec_tok_s);
         println!(
             "[{:4}] {name:18} | recalled={recs} ({rtoks:3} kv toks) | dec={dec_tok_s:5.1} tok/s | ans={:?}",
             if ok { "PASS" } else { "MISS" },
@@ -780,25 +820,84 @@ fn main() -> Result<(), String> {
         if !recalled_stmts.is_empty() {
             println!("       delivered: {recalled_stmts:?}");
         }
+        task_rows.push(serde_json::json!({
+            "task": name,
+            "query": q,
+            "expected": expected,
+            "answer": visible_ans,
+            "pass": ok,
+            "recalled_records": recs,
+            "rehydrated_kv_tokens": rtoks,
+            "decode_tok_s": (dec_tok_s * 10.0).round() / 10.0,
+            "delivered": recalled_stmts,
+        }));
     }
 
     let st = driver.gf.stats();
     let total_secs = t_eval.elapsed().as_secs_f64();
     let full_kv_mb = (st.true_len as f64 * driver.kv_len() as f64 * 4.0) / (1024.0 * 1024.0);
+    let field_mb = st.field_resident_bytes_fp16 as f64 / (1024.0 * 1024.0);
+    let avg_dec = if dec_speeds.is_empty() {
+        0.0
+    } else {
+        dec_speeds.iter().sum::<f64>() / dec_speeds.len() as f64
+    };
+    let vram_gib = driver.engine.bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
+
     println!(
-        "SUMMARY | mode={:?} | score={passed}/{total_q} | true_tokens={} | physical_ctx={} | compactions={} (compact_time={:.2}s) | field_resident={:.2} MB (full_kv_equiv={:.2} MB) | orbital_records={} (ram={:.1} KB, disk={:.1} KB) | wall={:.1}s",
+        "SUMMARY | mode={:?} | score={passed}/{total_q} | true_tokens={} | physical_ctx={} | compactions={} (compact_time={:.2}s) | field_resident={:.2} MB (full_kv_equiv={:.2} MB, {:.1}x) | orbital_records={} (ram={:.1} KB, disk={:.1} KB) | dec_avg={:.1} tok/s | wall={:.1}s",
         args.mode,
         st.true_len,
         args.frame_ctx,
         driver.compactions,
         driver.compact_secs,
-        st.field_resident_bytes_fp16 as f64 / (1024.0 * 1024.0),
+        field_mb,
         full_kv_mb,
+        if field_mb > 0.0 { full_kv_mb / field_mb } else { 0.0 },
         st.orbital_records,
         st.orbital_ram_bytes as f64 / 1024.0,
         st.orbital_disk_bytes as f64 / 1024.0,
+        avg_dec,
         total_secs,
     );
+
+    if let Some(ref out_path) = args.out_json {
+        use std::io::Write;
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let record = serde_json::json!({
+            "model": args.model.file_name().and_then(|s| s.to_str()).unwrap_or("unknown"),
+            "device": driver.engine.device(),
+            "mode": format!("{:?}", args.mode),
+            "thinking": args.thinking,
+            "target_filler_tokens": args.filler_tokens,
+            "true_tokens": st.true_len,
+            "physical_ctx": args.frame_ctx,
+            "vram_gib": (vram_gib * 100.0).round() / 100.0,
+            "field_resident_mb": (field_mb * 100.0).round() / 100.0,
+            "full_kv_equiv_mb": (full_kv_mb * 100.0).round() / 100.0,
+            "kv_compression_x": if field_mb > 0.0 { ((full_kv_mb / field_mb) * 10.0).round() / 10.0 } else { 0.0 },
+            "compactions": driver.compactions,
+            "compact_secs": (driver.compact_secs * 100.0).round() / 100.0,
+            "orbital_records": st.orbital_records,
+            "orbital_ram_kb": ((st.orbital_ram_bytes as f64 / 1024.0) * 10.0).round() / 10.0,
+            "orbital_disk_kb": ((st.orbital_disk_bytes as f64 / 1024.0) * 10.0).round() / 10.0,
+            "decode_tok_s_avg": (avg_dec * 10.0).round() / 10.0,
+            "wall_secs": (total_secs * 10.0).round() / 10.0,
+            "passed": passed,
+            "total": total_q,
+            "tasks": task_rows,
+        });
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(out_path)
+            .map_err(|e| format!("open {}: {e}", out_path.display()))?;
+        writeln!(f, "{record}").map_err(|e| format!("write {}: {e}", out_path.display()))?;
+    }
 
     let _ = std::fs::remove_file(&spill);
     Ok(())
