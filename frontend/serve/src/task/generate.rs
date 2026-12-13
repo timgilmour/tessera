@@ -41,7 +41,7 @@ super::entry!(Entry {
 
 /// Whether KV store settings require the paged KV layout.
 pub(super) fn wants_paged(o: &Options, settings: &Settings) -> bool {
-    if o.gravfield.is_some() {
+    if o.narmer.is_some() {
         return false;
     }
     if !o.kv_stores.is_empty() {
@@ -833,11 +833,11 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
                 .map_err(|e| e.to_string()),
         }
     })?;
-    if let Some(mode) = o.gravfield.as_deref() {
-        let topo = tessera_gravfield::discover_global_layers(&loaded.graph);
+    if let Some(mode) = o.narmer.as_deref() {
+        let topo = tessera_narmer::discover_global_layers(&loaded.graph);
         note!(
             o.progress,
-            "gravfield ({mode}): {} global causal layers, {} sliding, {} recurrent ops, {} shared global (linear bf16 frame, {} slots)",
+            "narmer ({mode}): {} global causal layers, {} sliding, {} recurrent ops, {} shared global (linear bf16 frame, {} slots)",
             topo.global_layers.len(),
             topo.sliding_layers,
             topo.recurrent_ops,

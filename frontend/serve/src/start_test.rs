@@ -223,14 +223,14 @@ fn loading_flags() {
 }
 
 #[test]
-fn gravfield_flag_configures_bf16_and_two_slots() {
+fn narmer_flag_configures_bf16_and_two_slots() {
     let mut opts = Options {
         slots: 1,
         ..Options::default()
     };
-    assert!(opts.flag("--gravfield", "invalid".into()).is_none());
-    assert!(opts.flag("--gravfield", "field-orbital".into()).is_some());
-    assert_eq!(opts.gravfield.as_deref(), Some("field-orbital"));
+    assert!(opts.flag("--narmer", "invalid".into()).is_none());
+    assert!(opts.flag("--narmer", "field-orbital".into()).is_some());
+    assert_eq!(opts.narmer.as_deref(), Some("field-orbital"));
     assert_eq!(opts.kv_dtype.as_deref(), Some("bf16"));
     assert!(opts.slots >= 2);
 }

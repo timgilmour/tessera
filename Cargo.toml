@@ -3,7 +3,7 @@ resolver = "3"
 members = [
     "engine/codecs/*",
     "engine/engine",
-    "engine/gravfield",
+    "engine/narmer",
     "engine/hooks",
     "engine/gpu/*",
     "engine/ir/*",
@@ -27,7 +27,7 @@ members = [
     "frontend/chat/formats",
     "frontend/chat/kimi",
     "tools/calibrate",
-    "tools/gravfield-eval",
+    "tools/narmer-eval",
     "tools/hessians",
     "tools/inspect",
     "tools/load",
@@ -66,7 +66,7 @@ tessera-codegen = { path = "engine/plan/codegen" }
 tessera-engine-comm = { path = "engine/plan/comm" }
 tessera-engine-hooks = { path = "engine/hooks" }
 tessera-engine = { path = "engine/engine" }
-tessera-gravfield = { path = "engine/gravfield" }
+tessera-narmer = { path = "engine/narmer" }
 tessera-engine-settings = { path = "engine/settings" }
 tessera-frontend-comm = { path = "frontend/comm" }
 tessera-frontend-settings = { path = "frontend/settings" }

@@ -1,0 +1,11 @@
+[package]
+name = "tessera-narmer"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+narmer-core = { path = "../../../../../narmer/crates/narmer-core" }
+narmer-gpu = { path = "../../../../../narmer/crates/narmer-gpu" }
+tessera-graph.workspace = true

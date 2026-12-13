@@ -802,17 +802,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gravfield-core"
-version = "0.1.0"
-
-[[package]]
-name = "gravfield-gpu"
-version = "0.1.0"
-dependencies = [
- "gravfield-core",
-]
-
-[[package]]
 name = "graviola"
 version = "0.4.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1364,6 +1353,17 @@ dependencies = [
  "indexmap",
  "rustc-hash 1.1.0",
  "thiserror",
+]
+
+[[package]]
+name = "narmer-core"
+version = "0.1.0"
+
+[[package]]
+name = "narmer-gpu"
+version = "0.1.0"
+dependencies = [
+ "narmer-core",
 ]
 
 [[package]]
@@ -2961,33 +2961,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tessera-gravfield"
-version = "0.1.0"
-dependencies = [
- "gravfield-core",
- "gravfield-gpu",
- "tessera-graph",
-]
-
-[[package]]
-name = "tessera-gravfield-eval"
-version = "0.1.0"
-dependencies = [
- "gravfield-core",
- "serde_json",
- "tessera-bundle",
- "tessera-device-grid",
- "tessera-engine",
- "tessera-engine-settings",
- "tessera-frontend-settings",
- "tessera-gravfield",
- "tessera-lower",
- "tessera-run",
- "tessera-run-device",
- "tessera-tokenize",
-]
-
-[[package]]
 name = "tessera-guest"
 version = "0.1.0"
 dependencies = [
@@ -3369,6 +3342,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-narmer"
+version = "0.1.0"
+dependencies = [
+ "narmer-core",
+ "narmer-gpu",
+ "tessera-graph",
+]
+
+[[package]]
+name = "tessera-narmer-eval"
+version = "0.1.0"
+dependencies = [
+ "narmer-core",
+ "serde_json",
+ "tessera-bundle",
+ "tessera-device-grid",
+ "tessera-engine",
+ "tessera-engine-settings",
+ "tessera-frontend-settings",
+ "tessera-lower",
+ "tessera-narmer",
+ "tessera-run",
+ "tessera-run-device",
+ "tessera-tokenize",
+]
+
+[[package]]
 name = "tessera-overlay"
 version = "0.1.0"
 dependencies = [
@@ -3730,6 +3730,7 @@ dependencies = [
  "tessera-frontend-settings",
  "tessera-http",
  "tessera-models",
+ "tessera-narmer",
  "tessera-realtime",
  "tessera-speech",
  "tessera-tasks",

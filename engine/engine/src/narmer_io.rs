@@ -1,4 +1,4 @@
-//! Kept-KV row I/O and scratch-slot helpers for `gravfield` integration.
+//! Kept-KV row I/O and scratch-slot helpers for `narmer` integration.
 //!
 //! Reads and writes dense linear BF16/F32 kept KV rows on GPU buffers via `Held::download`
 //! and `Held::upload_at`, resets recurrent slot states for ephemeral Slot 1 rehydration,

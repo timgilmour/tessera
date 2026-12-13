@@ -1,4 +1,4 @@
-//! Tessera adapter for `gravfield`: automatic global-attention layer discovery from
+//! Tessera adapter for `narmer`: automatic global-attention layer discovery from
 //! `tessera_graph::Graph` and two-tier fixed-frame KV session integration.
 //!
 //! Sliding-window (`Mask::Back`) and recurrent (`Op::Delta`, `Op::Ssm`, `Op::Conv`) layers
@@ -8,14 +8,14 @@ use std::collections::BTreeSet;
 use std::io;
 use std::path::Path;
 
-use gravfield_core::{
-    GravfieldConfig, GravfieldSession, MaterializedFrame, OperatingMode, RehydrateJob,
+use narmer_core::{
+    NarmerConfig, NarmerSession, MaterializedFrame, OperatingMode, RehydrateJob,
     RehydratedToken, Rehydrator, RopeLayout, SessionInitError, SessionStats, TurnPrep,
 };
 use tessera_graph::{Graph, Mask, Op};
 
-pub use gravfield_core;
-pub use gravfield_gpu;
+pub use narmer_core;
+pub use narmer_gpu;
 
 /// One discovered global full-attention layer in a Tessera `Graph`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,7 +35,7 @@ pub struct GlobalLayerBinding {
 /// Summary of global full-attention vs O(1) layers discovered from a `Graph`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GraphTopology {
-    /// Global causal attention layers managed by `gravfield` (deduplicated by shared KV slot).
+    /// Global causal attention layers managed by `narmer` (deduplicated by shared KV slot).
     pub global_layers: Vec<GlobalLayerBinding>,
     /// Number of sliding-window (`Mask::Back`) layers left untouched.
     pub sliding_layers: usize,
@@ -73,7 +73,7 @@ pub fn discover_global_layers(graph: &Graph) -> GraphTopology {
                         .and_then(|&id| find_kept_index(graph, id.0 as usize, 6));
 
                     // Gemma 4 and similar architectures share KV tensors across multiple layers;
-                    // gravfield only allocates field state once per unique kept KV tensor.
+                    // narmer only allocates field state once per unique kept KV tensor.
                     if let Some(kk) = k_kept
                         && !seen_k_kept.insert(kk)
                     {
@@ -140,20 +140,20 @@ fn kv_shape_dims(graph: &Graph, node_idx: usize) -> (usize, usize) {
     (num_kv_heads, head_dim)
 }
 
-/// Builds a default `GravfieldConfig` matched to a discovered `GraphTopology`.
+/// Builds a default `NarmerConfig` matched to a discovered `GraphTopology`.
 pub fn config_for_topology(
     topo: &GraphTopology,
     rotary_dim: usize,
     rope_theta: f32,
     mode: OperatingMode,
-) -> GravfieldConfig {
+) -> NarmerConfig {
     let num_global_layers = topo.global_layers.len().max(1);
     let first = topo.global_layers.first();
     let num_kv_heads = first.map_or(1, |l| l.num_kv_heads);
     let head_dim = first.map_or(128, |l| l.head_dim);
     let rot = rotary_dim.min(head_dim) & !1usize;
 
-    GravfieldConfig {
+    NarmerConfig {
         mode,
         num_global_layers,
         num_kv_heads,
@@ -161,7 +161,7 @@ pub fn config_for_topology(
         rotary_dim: rot,
         rope_layout: RopeLayout::RotateHalf,
         rope_theta,
-        ..GravfieldConfig::default()
+        ..NarmerConfig::default()
     }
 }
 
@@ -213,13 +213,13 @@ where
     }
 }
 
-/// Tessera-bound `gravfield` session holding both the discovered `GraphTopology` and active state.
-pub struct TesseraGravfield {
+/// Tessera-bound `narmer` session holding both the discovered `GraphTopology` and active state.
+pub struct TesseraNarmer {
     topology: GraphTopology,
-    session: GravfieldSession,
+    session: NarmerSession,
 }
 
-impl TesseraGravfield {
+impl TesseraNarmer {
     pub fn from_graph(
         graph: &Graph,
         rotary_dim: usize,
@@ -229,7 +229,7 @@ impl TesseraGravfield {
     ) -> Result<Self, SessionInitError> {
         let topology = discover_global_layers(graph);
         let cfg = config_for_topology(&topology, rotary_dim, rope_theta, mode);
-        let session = GravfieldSession::new(cfg, spill_path)?;
+        let session = NarmerSession::new(cfg, spill_path)?;
         Ok(Self { topology, session })
     }
 
@@ -237,27 +237,27 @@ impl TesseraGravfield {
         &self.topology
     }
 
-    pub fn session(&self) -> &GravfieldSession {
+    pub fn session(&self) -> &NarmerSession {
         &self.session
     }
 
-    pub fn session_mut(&mut self) -> &mut GravfieldSession {
+    pub fn session_mut(&mut self) -> &mut NarmerSession {
         &mut self.session
     }
 
     /// Returns the embedded ROCm/HIP kernel sources for Tessera's `hiprtc` cache.
     pub fn rocm_kernel_sources() -> (&'static str, &'static str) {
         (
-            gravfield_gpu::GRAVFIELD_COMMON_H,
-            gravfield_gpu::GRAVFIELD_HIP_SRC,
+            narmer_gpu::NARMER_COMMON_H,
+            narmer_gpu::NARMER_HIP_SRC,
         )
     }
 
     /// Returns the embedded CUDA kernel sources for Tessera's `nvrtc` cache.
     pub fn cuda_kernel_sources() -> (&'static str, &'static str) {
         (
-            gravfield_gpu::GRAVFIELD_COMMON_H,
-            gravfield_gpu::GRAVFIELD_CUDA_SRC,
+            narmer_gpu::NARMER_COMMON_H,
+            narmer_gpu::NARMER_CUDA_SRC,
         )
     }
 
@@ -297,7 +297,7 @@ impl TesseraGravfield {
 
     pub fn from_graph_with_config(
         graph: &Graph,
-        mut cfg: GravfieldConfig,
+        mut cfg: NarmerConfig,
         spill_path: Option<&Path>,
     ) -> Result<Self, SessionInitError> {
         let topology = discover_global_layers(graph);
@@ -307,7 +307,7 @@ impl TesseraGravfield {
             cfg.head_dim = first.head_dim;
             cfg.rotary_dim = cfg.rotary_dim.min(first.head_dim) & !1usize;
         }
-        let session = GravfieldSession::new(cfg, spill_path)?;
+        let session = NarmerSession::new(cfg, spill_path)?;
         Ok(Self { topology, session })
     }
 
@@ -438,7 +438,7 @@ mod tests {
             numerics: None,
         });
 
-        let tg = TesseraGravfield::from_graph(
+        let tg = TesseraNarmer::from_graph(
             &g,
             64, // Partial RoPE (64 rotary, 64 NOPE)
             1_000_000.0,

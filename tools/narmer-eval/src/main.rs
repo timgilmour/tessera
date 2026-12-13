@@ -1,4 +1,4 @@
-//! Live GPU runner and ablation verifier for `gravfield` on Tessera.
+//! Live GPU runner and ablation verifier for `narmer` on Tessera.
 //!
 //! Runs unmodified Tessera models (e.g. Qwen3.8-27B or Qwen4-35B-A3B) inside a small,
 //! fixed physical KV cache (`--frame-ctx 1536`) across arbitrarily long inputs:
@@ -10,12 +10,12 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use gravfield_core::{GravfieldConfig, OperatingMode, RehydratedToken, RopeLayout};
+use narmer_core::{NarmerConfig, OperatingMode, RehydratedToken, RopeLayout};
 use tessera_bundle::Overrides;
 use tessera_engine::form::BF16_FORM;
 use tessera_engine::progress::Progress;
 use tessera_engine::{Engine, Pins, PleStore, Recipe, Row, Steps};
-use tessera_gravfield::{GlobalLayerBinding, RehydratePrompt, TesseraGravfield};
+use tessera_narmer::{GlobalLayerBinding, RehydratePrompt, TesseraNarmer};
 use tessera_tokenize::hf::Hf;
 
 struct Args {
@@ -151,7 +151,7 @@ fn read_rope_from_config(model_dir: &Path, default_rotary: usize, default_theta:
 struct LiveDriver<'a> {
     engine: &'a mut Engine,
     tok: &'a Hf,
-    gf: TesseraGravfield,
+    gf: TesseraNarmer,
     bindings: Vec<GlobalLayerBinding>,
     kv_heads: usize,
     head_dim: usize,
@@ -166,7 +166,7 @@ struct LiveDriver<'a> {
     compactions: u64,
     /// Total tokens pushed through the model (true length).
     total_fed: u64,
-    /// Total time spent in gravfield compaction/sync.
+    /// Total time spent in narmer compaction/sync.
     compact_secs: f64,
 }
 
@@ -174,7 +174,7 @@ impl<'a> LiveDriver<'a> {
     fn new(
         engine: &'a mut Engine,
         tok: &'a Hf,
-        gf: TesseraGravfield,
+        gf: TesseraNarmer,
         frame_ctx: usize,
         chunk_size: usize,
         system_prompt: &str,
@@ -252,7 +252,7 @@ impl<'a> LiveDriver<'a> {
         Ok((ks, vs))
     }
 
-    /// Prefills the anchor (system prompt) into Slot 0 and locks it into gravfield's anchor band.
+    /// Prefills the anchor (system prompt) into Slot 0 and locks it into narmer's anchor band.
     fn seed_anchor(&mut self) -> Result<(), String> {
         self.engine
             .reset_slot_recurrent(0)
@@ -331,7 +331,7 @@ impl<'a> LiveDriver<'a> {
         Ok(())
     }
 
-    /// Feeds `tokens` into Slot 0 in chunks, absorbing every chunk into gravfield
+    /// Feeds `tokens` into Slot 0 in chunks, absorbing every chunk into narmer
     /// and compacting Slot 0 whenever the physical KV buffer approaches `frame_ctx`.
     fn feed_tokens(&mut self, tokens: &[u32], capture_nll: bool) -> Result<Vec<f32>, String> {
         let mut all_nlls = Vec::with_capacity(tokens.len());
@@ -608,7 +608,7 @@ fn main() -> Result<(), String> {
         read_rope_from_config(&args.model, args.rotary_dim, args.rope_theta);
 
     eprintln!(
-        "gravfield-eval: model={} mode={:?} frame_ctx={} filler={} rotary={} theta={}",
+        "narmer-eval: model={} mode={:?} frame_ctx={} filler={} rotary={} theta={}",
         args.model.display(),
         args.mode,
         args.frame_ctx,
@@ -660,7 +660,7 @@ fn main() -> Result<(), String> {
         engine.bytes() as f64 / (1024.0 * 1024.0 * 1024.0)
     );
 
-    let gf_cfg = GravfieldConfig {
+    let nm_cfg = NarmerConfig {
         mode: args.mode,
         rotary_dim,
         rope_layout: RopeLayout::RotateHalf,
@@ -672,12 +672,12 @@ fn main() -> Result<(), String> {
         bridge_cap: args.bridge_cap,
         window_cap: args.window_cap,
         orbital_ram_budget_bytes: 64 * 1024,
-        ..GravfieldConfig::default()
+        ..NarmerConfig::default()
     };
 
-    let spill = std::env::temp_dir().join(format!("tessera_gravfield_{}.bin", args.mode as u32));
-    let gf = TesseraGravfield::from_graph_with_config(engine.graph(), gf_cfg, Some(&spill))
-        .map_err(|e| format!("gravfield init: {e}"))?;
+    let spill = std::env::temp_dir().join(format!("tessera_narmer_{}.bin", args.mode as u32));
+    let gf = TesseraNarmer::from_graph_with_config(engine.graph(), nm_cfg, Some(&spill))
+        .map_err(|e| format!("narmer init: {e}"))?;
 
     eprintln!(
         "discovered topology: {} global causal layers ({} kv_heads x {} dim), {} sliding layers, {} recurrent ops, {} shared global",
@@ -749,7 +749,7 @@ fn main() -> Result<(), String> {
     let mut total_q = 0usize;
 
     println!(
-        "\n=== LIVE R9700 GRAVFIELD EVAL ({:?}, thinking={}) ===",
+        "\n=== LIVE R9700 NARMER EVAL ({:?}, thinking={}) ===",
         args.mode, args.thinking
     );
     for (name, q, expected) in queries {
