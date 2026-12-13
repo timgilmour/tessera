@@ -21,6 +21,7 @@ use tessera_lower::{Cache, Device, PEEK};
 use tessera_run::{Run, open};
 use tessera_run_device as _;
 
+mod gravfield_io;
 mod model;
 mod owned;
 mod pick;
@@ -43,6 +44,7 @@ mod target_test;
 pub mod testing;
 mod tree;
 
+pub use gravfield_io::KeptRowMeta;
 pub use guide::{
     Allowed, Edit, FEW, Fault, Guide, Move, Penalties, Prefix, Program, Scoped, Stacked, Term,
 };

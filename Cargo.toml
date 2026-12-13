@@ -27,6 +27,7 @@ members = [
     "frontend/chat/formats",
     "frontend/chat/kimi",
     "tools/calibrate",
+    "tools/gravfield-eval",
     "tools/hessians",
     "tools/inspect",
     "tools/load",

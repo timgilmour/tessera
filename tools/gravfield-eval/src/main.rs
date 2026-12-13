@@ -1,0 +1,805 @@
+//! Live GPU runner and ablation verifier for `gravfield` on Tessera.
+//!
+//! Runs unmodified Tessera models (e.g. Qwen3.8-27B or Qwen4-35B-A3B) inside a small,
+//! fixed physical KV cache (`--frame-ctx 1536`) across arbitrarily long inputs:
+//! - Slot 0 holds the fixed-frame `[anchor][gist][recalled][bridge][window]` KV state.
+//! - Slot 1 serves as the ephemeral contextual KV rehydration scratchpad sharing weights.
+
+use std::env;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use gravfield_core::{GravfieldConfig, OperatingMode, RehydratedToken, RopeLayout};
+use tessera_bundle::Overrides;
+use tessera_engine::form::BF16_FORM;
+use tessera_engine::progress::Progress;
+use tessera_engine::{Engine, Pins, PleStore, Recipe, Row, Steps};
+use tessera_gravfield::{GlobalLayerBinding, RehydratePrompt, TesseraGravfield};
+use tessera_tokenize::hf::Hf;
+
+struct Args {
+    model: PathBuf,
+    mode: OperatingMode,
+    frame_ctx: usize,
+    filler_tokens: usize,
+    chunk_size: usize,
+    max_new_tokens: usize,
+    gist_cap: usize,
+    recalled_cap: usize,
+    window_cap: usize,
+    bridge_cap: usize,
+    rotary_dim: usize,
+    rope_theta: f32,
+    bench: String,
+    capture_surprisals: bool,
+    thinking: bool,
+}
+
+impl Args {
+    fn parse() -> Self {
+        let mut a = Self {
+            model: PathBuf::from("/mnt/fast/models/tessera/qwen3.8-27b-exlr8-bit235"),
+            mode: OperatingMode::FieldAndOrbital,
+            frame_ctx: 1536,
+            filler_tokens: 4096,
+            chunk_size: 256,
+            max_new_tokens: 96,
+            gist_cap: 384,
+            recalled_cap: 192,
+            window_cap: 256,
+            bridge_cap: 64,
+            rotary_dim: 64,
+            rope_theta: 10_000_000.0,
+            bench: "all".into(),
+            capture_surprisals: true,
+            thinking: false,
+        };
+        let raw: Vec<String> = env::args().skip(1).collect();
+        let mut i = 0;
+        while i < raw.len() {
+            match raw[i].as_str() {
+                "--model" if i + 1 < raw.len() => {
+                    a.model = PathBuf::from(&raw[i + 1]);
+                    i += 2;
+                }
+                "--mode" if i + 1 < raw.len() => {
+                    a.mode = match raw[i + 1].as_str() {
+                        "field-orbital" | "full-sgf" => OperatingMode::FieldAndOrbital,
+                        "field-only" => OperatingMode::FieldOnly,
+                        "streaming" => OperatingMode::StreamingBaseline,
+                        other => panic!("unknown --mode `{other}` (use field-orbital|field-only|streaming)"),
+                    };
+                    i += 2;
+                }
+                "--frame-ctx" if i + 1 < raw.len() => {
+                    a.frame_ctx = raw[i + 1].parse().expect("valid --frame-ctx");
+                    i += 2;
+                }
+                "--filler-tokens" if i + 1 < raw.len() => {
+                    a.filler_tokens = raw[i + 1].parse().expect("valid --filler-tokens");
+                    i += 2;
+                }
+                "--chunk-size" if i + 1 < raw.len() => {
+                    a.chunk_size = raw[i + 1].parse().expect("valid --chunk-size");
+                    i += 2;
+                }
+                "--max-new-tokens" if i + 1 < raw.len() => {
+                    a.max_new_tokens = raw[i + 1].parse().expect("valid --max-new-tokens");
+                    i += 2;
+                }
+                "--gist-cap" if i + 1 < raw.len() => {
+                    a.gist_cap = raw[i + 1].parse().expect("valid --gist-cap");
+                    i += 2;
+                }
+                "--recalled-cap" if i + 1 < raw.len() => {
+                    a.recalled_cap = raw[i + 1].parse().expect("valid --recalled-cap");
+                    i += 2;
+                }
+                "--window-cap" if i + 1 < raw.len() => {
+                    a.window_cap = raw[i + 1].parse().expect("valid --window-cap");
+                    i += 2;
+                }
+                "--bench" if i + 1 < raw.len() => {
+                    a.bench = raw[i + 1].clone();
+                    i += 2;
+                }
+                "--no-surprisals" => {
+                    a.capture_surprisals = false;
+                    i += 1;
+                }
+                "--thinking" => {
+                    a.thinking = true;
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+        }
+        a
+    }
+}
+
+/// Reads `(rotary_dim, rope_theta)` from `<model>/config.json` when available.
+fn read_rope_from_config(model_dir: &Path, default_rotary: usize, default_theta: f32) -> (usize, f32) {
+    let Ok(raw) = std::fs::read_to_string(model_dir.join("config.json")) else {
+        return (default_rotary, default_theta);
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return (default_rotary, default_theta);
+    };
+    let tc = val.get("text_config").unwrap_or(&val);
+    let head_dim = tc
+        .get("head_dim")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(256) as f64;
+    let factor = tc
+        .get("partial_rotary_factor")
+        .or_else(|| tc.get("rope_parameters").and_then(|r| r.get("partial_rotary_factor")))
+        .and_then(|v| v.as_f64())
+        .unwrap_or(1.0);
+    let rotary = ((head_dim * factor).round() as usize) & !1usize;
+    let theta = tc
+        .get("rope_theta")
+        .or_else(|| tc.get("rope_parameters").and_then(|r| r.get("rope_theta")))
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .unwrap_or(default_theta);
+    (if rotary > 0 { rotary } else { default_rotary }, theta)
+}
+
+/// Drives Slot 0 (fixed frame) + Slot 1 (ephemeral KV rehydration) on a live Tessera `Engine`.
+struct LiveDriver<'a> {
+    engine: &'a mut Engine,
+    tok: &'a Hf,
+    gf: TesseraGravfield,
+    bindings: Vec<GlobalLayerBinding>,
+    kv_heads: usize,
+    head_dim: usize,
+    frame_ctx: usize,
+    chunk_size: usize,
+    system_prompt: String,
+    system_ids: Vec<u32>,
+    stop_ids: Vec<u32>,
+    /// Current physical write cursor on Slot 0 (`0 .. frame_ctx`).
+    slot0_pos: usize,
+    /// Number of compaction cycles executed on Slot 0.
+    compactions: u64,
+    /// Total tokens pushed through the model (true length).
+    total_fed: u64,
+    /// Total time spent in gravfield compaction/sync.
+    compact_secs: f64,
+}
+
+impl<'a> LiveDriver<'a> {
+    fn new(
+        engine: &'a mut Engine,
+        tok: &'a Hf,
+        gf: TesseraGravfield,
+        frame_ctx: usize,
+        chunk_size: usize,
+        system_prompt: &str,
+    ) -> Result<Self, String> {
+        let bindings = gf.topology().global_layers.clone();
+        let kv_heads = gf.session().config().num_kv_heads;
+        let head_dim = gf.session().config().head_dim;
+
+        let mut stop_ids = Vec::new();
+        for s in ["<|im_end|>", "<|endoftext|>", "<end_of_turn>", "<eos>"] {
+            if let Some(id) = tok.id(s)
+                && !stop_ids.contains(&id)
+            {
+                stop_ids.push(id);
+            }
+        }
+
+        let sys_wrapped = format!("<|im_start|>system\n{system_prompt}<|im_end|>\n");
+        let system_ids = tok.encode_marked(&sys_wrapped).map_err(|e| e.to_string())?;
+
+        Ok(Self {
+            engine,
+            tok,
+            gf,
+            bindings,
+            kv_heads,
+            head_dim,
+            frame_ctx,
+            chunk_size: chunk_size.max(16),
+            system_prompt: sys_wrapped,
+            system_ids,
+            stop_ids,
+            slot0_pos: 0,
+            compactions: 0,
+            total_fed: 0,
+            compact_secs: 0.0,
+        })
+    }
+
+    fn kv_len(&self) -> usize {
+        self.bindings.len() * self.kv_heads * self.head_dim
+    }
+
+    /// Downloads `count` rows `[start_pos .. start_pos + count)` across all global layers on `slot_id`.
+    /// Returns `(per_tok_k, per_tok_v)` where each entry has length `num_global * kv_heads * head_dim`.
+    fn pull_slot_kv(
+        engine: &mut Engine,
+        bindings: &[GlobalLayerBinding],
+        kv_heads: usize,
+        head_dim: usize,
+        slot_id: u32,
+        start_pos: usize,
+        count: usize,
+    ) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>), String> {
+        let row_w = kv_heads * head_dim;
+        let full_w = bindings.len() * row_w;
+        let mut ks = vec![vec![0.0_f32; full_w]; count];
+        let mut vs = vec![vec![0.0_f32; full_w]; count];
+
+        for (l_idx, b) in bindings.iter().enumerate() {
+            let kk = b.k_kept.ok_or("global layer missing k_kept")?;
+            let vk = b.v_kept.ok_or("global layer missing v_kept")?;
+            let k_raw = engine
+                .read_kept_rows_f32(kk, slot_id, start_pos, count)
+                .map_err(|e| format!("read k_kept {kk}: {e}"))?;
+            let v_raw = engine
+                .read_kept_rows_f32(vk, slot_id, start_pos, count)
+                .map_err(|e| format!("read v_kept {vk}: {e}"))?;
+            let l_off = l_idx * row_w;
+            for t in 0..count {
+                ks[t][l_off..l_off + row_w].copy_from_slice(&k_raw[t * row_w..(t + 1) * row_w]);
+                vs[t][l_off..l_off + row_w].copy_from_slice(&v_raw[t * row_w..(t + 1) * row_w]);
+            }
+        }
+        Ok((ks, vs))
+    }
+
+    /// Prefills the anchor (system prompt) into Slot 0 and locks it into gravfield's anchor band.
+    fn seed_anchor(&mut self) -> Result<(), String> {
+        self.engine
+            .reset_slot_recurrent(0)
+            .map_err(|e| e.to_string())?;
+        let anchor_ids = self.system_ids.clone();
+        let rows: Vec<Row> = anchor_ids
+            .iter()
+            .enumerate()
+            .map(|(i, &token)| Row {
+                slot: 0,
+                token,
+                position: i as u32,
+            })
+            .collect();
+        self.engine
+            .prefill_rows_only(&rows)
+            .map_err(|e| format!("anchor prefill: {e}"))?;
+        let (ks, vs) = Self::pull_slot_kv(
+            self.engine,
+            &self.bindings,
+            self.kv_heads,
+            self.head_dim,
+            0,
+            0,
+            anchor_ids.len(),
+        )?;
+        for (i, (k, v)) in ks.iter().zip(vs.iter()).enumerate() {
+            self.gf.session_mut().push_anchor_token(k, v, i as f32);
+        }
+        self.slot0_pos = anchor_ids.len();
+        self.total_fed = anchor_ids.len() as u64;
+        Ok(())
+    }
+
+    /// Flushes bridges, materializes the dense fixed frame across all global layers,
+    /// and uploads `[0 .. frame_len)` back into Slot 0 on GPU.
+    fn compact_slot0(&mut self) -> Result<(), String> {
+        let t0 = Instant::now();
+        self.gf.session_mut().flush_bridges();
+
+        let mut new_len = 0usize;
+        let row_w = self.kv_heads * self.head_dim;
+
+        for (l_idx, b) in self.bindings.iter().enumerate() {
+            let kk = b.k_kept.ok_or("global layer missing k_kept")?;
+            let vk = b.v_kept.ok_or("global layer missing v_kept")?;
+            let mut frames = Vec::with_capacity(self.kv_heads);
+            for h in 0..self.kv_heads {
+                frames.push(self.gf.materialize_layer_head_dense(l_idx, h));
+            }
+            let n_slots = frames[0].len;
+            new_len = n_slots;
+            let mut k_interleaved = vec![0.0_f32; n_slots * row_w];
+            let mut v_interleaved = vec![0.0_f32; n_slots * row_w];
+            for pos in 0..n_slots {
+                for h in 0..self.kv_heads {
+                    let src_off = pos * self.head_dim;
+                    let dst_off = pos * row_w + h * self.head_dim;
+                    k_interleaved[dst_off..dst_off + self.head_dim]
+                        .copy_from_slice(&frames[h].k_frame[src_off..src_off + self.head_dim]);
+                    v_interleaved[dst_off..dst_off + self.head_dim]
+                        .copy_from_slice(&frames[h].v_frame[src_off..src_off + self.head_dim]);
+                }
+            }
+            self.engine
+                .write_kept_rows_f32(kk, 0, 0, &k_interleaved)
+                .map_err(|e| format!("write k_kept {kk}: {e}"))?;
+            self.engine
+                .write_kept_rows_f32(vk, 0, 0, &v_interleaved)
+                .map_err(|e| format!("write v_kept {vk}: {e}"))?;
+        }
+
+        self.slot0_pos = new_len;
+        self.compactions += 1;
+        self.compact_secs += t0.elapsed().as_secs_f64();
+        Ok(())
+    }
+
+    /// Feeds `tokens` into Slot 0 in chunks, absorbing every chunk into gravfield
+    /// and compacting Slot 0 whenever the physical KV buffer approaches `frame_ctx`.
+    fn feed_tokens(&mut self, tokens: &[u32], capture_nll: bool) -> Result<Vec<f32>, String> {
+        let mut all_nlls = Vec::with_capacity(tokens.len());
+        let mut offset = 0usize;
+
+        while offset < tokens.len() {
+            // Compact before overflowing the physical fixed KV buffer.
+            let headroom = self.frame_ctx.saturating_sub(self.slot0_pos + 16);
+            if headroom < self.chunk_size.min(tokens.len() - offset) {
+                self.compact_slot0()?;
+            }
+            let avail = self.frame_ctx.saturating_sub(self.slot0_pos + 1).max(1);
+            let take = (tokens.len() - offset).min(self.chunk_size).min(avail);
+            let slice = &tokens[offset..offset + take];
+            let start_pos = self.slot0_pos;
+
+            let rows: Vec<Row> = slice
+                .iter()
+                .enumerate()
+                .map(|(i, &token)| Row {
+                    slot: 0,
+                    token,
+                    position: (start_pos + i) as u32,
+                })
+                .collect();
+
+            if capture_nll {
+                let (_, nlls) = self
+                    .engine
+                    .prefill_with_surprisals(&rows)
+                    .map_err(|e| format!("prefill_with_surprisals: {e}"))?;
+                all_nlls.extend_from_slice(&nlls);
+            } else {
+                self.engine
+                    .prefill_rows_only(&rows)
+                    .map_err(|e| format!("prefill_rows_only: {e}"))?;
+            }
+
+            let (ks, vs) = Self::pull_slot_kv(
+                self.engine,
+                &self.bindings,
+                self.kv_heads,
+                self.head_dim,
+                0,
+                start_pos,
+                take,
+            )?;
+            for i in 0..take {
+                self.gf.session_mut().push_token(
+                    &ks[i],
+                    &vs[i],
+                    (start_pos + i) as f32,
+                    slice[i],
+                );
+            }
+
+            self.slot0_pos += take;
+            self.total_fed += take as u64;
+            offset += take;
+        }
+        Ok(all_nlls)
+    }
+
+    /// Runs joint single-pass contextual KV rehydration on **Slot 1** sharing model weights (§3.4),
+    /// then compacts Slot 0 so the rehydrated KV sits in `[recalled pool]` directly behind `[window]`.
+    ///
+    /// Rehydrating all selected records chronologically in one Slot 1 pass lets later updates
+    /// attend directly to earlier superseded statements while also amortizing `[system_prompt]`.
+    fn prepare_turn_with_slot1_rehydration(
+        &mut self,
+        query_text: &str,
+    ) -> Result<(usize, usize, Vec<String>), String> {
+        let prep = self
+            .gf
+            .begin_user_turn::<fn(&RehydratePrompt) -> io::Result<Vec<RehydratedToken>>>(
+                query_text, None,
+            )
+            .map_err(|e| format!("begin_user_turn: {e}"))?;
+
+        if prep.recalled_jobs.is_empty() {
+            return Ok((0, 0, Vec::new()));
+        }
+
+        let recalled_stmts: Vec<String> = prep
+            .recalled_jobs
+            .iter()
+            .map(|j| format!("[day {}] {}", j.timestamp_day, j.statement))
+            .collect();
+
+        let prefix = self.system_prompt.clone();
+        let mut full = prefix.clone();
+        for job in &prep.recalled_jobs {
+            full.push_str(&format!(
+                "<|im_start|>user\n[Day {}] {}<|im_end|>\n",
+                job.timestamp_day, job.statement
+            ));
+        }
+
+        let prefix_ids = self.tok.encode_marked(&prefix).map_err(|e| e.to_string())?;
+        let full_ids = self.tok.encode_marked(&full).map_err(|e| e.to_string())?;
+
+        let mut injected = 0usize;
+        if full_ids.len() < self.frame_ctx && prefix_ids.len() < full_ids.len() {
+            self.engine
+                .reset_slot_recurrent(1)
+                .map_err(|e| format!("reset slot 1: {e}"))?;
+            let rows: Vec<Row> = full_ids
+                .iter()
+                .enumerate()
+                .map(|(i, &token)| Row {
+                    slot: 1,
+                    token,
+                    position: i as u32,
+                })
+                .collect();
+            self.engine
+                .prefill_rows_only(&rows)
+                .map_err(|e| format!("slot 1 rehydrate prefill: {e}"))?;
+
+            let stmt_start = prefix_ids.len();
+            let stmt_len = (full_ids.len() - stmt_start).min(self.gf.session().config().recalled_cap);
+            let (ks, vs) = Self::pull_slot_kv(
+                self.engine,
+                &self.bindings,
+                self.kv_heads,
+                self.head_dim,
+                1,
+                stmt_start,
+                stmt_len,
+            )?;
+            let last_true_pos = prep
+                .recalled_jobs
+                .last()
+                .map_or(0, |j| j.true_pos);
+            for i in 0..stmt_len {
+                self.gf.session_mut().field_mut().push_recalled_token(
+                    &ks[i],
+                    &vs[i],
+                    (stmt_start + i) as f32,
+                    last_true_pos,
+                );
+                injected += 1;
+            }
+        }
+
+        // Materialize the new `[recalled pool]` into Slot 0 before feeding the user question!
+        if injected > 0 {
+            self.compact_slot0()?;
+        }
+        Ok((prep.recalled_jobs.len(), injected, recalled_stmts))
+    }
+
+    /// Runs a complete user turn: Slot-1 orbital recall -> feed user prompt -> commit orbital memory -> greedy decode.
+    fn run_turn(
+        &mut self,
+        user_text: &str,
+        timestamp_day: i32,
+        max_new_tokens: usize,
+        capture_surprisals: bool,
+        generate_answer: bool,
+        thinking: bool,
+    ) -> Result<(String, usize, usize, f64, Vec<String>), String> {
+        let (recalled_recs, rehydrated_toks, recalled_stmts) = if generate_answer {
+            self.prepare_turn_with_slot1_rehydration(user_text)?
+        } else {
+            (0, 0, Vec::new())
+        };
+
+        let turn_start_true = self.total_fed;
+        let wrapped = if generate_answer {
+            if thinking {
+                format!("<|im_start|>user\n{user_text}<|im_end|>\n<|im_start|>assistant\n<think>\n")
+            } else {
+                format!("<|im_start|>user\n{user_text}<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n")
+            }
+        } else {
+            format!("<|im_start|>user\n{user_text}<|im_end|>\n")
+        };
+        let prompt_ids = self.tok.encode_marked(&wrapped).map_err(|e| e.to_string())?;
+        if prompt_ids.is_empty() {
+            return Ok((String::new(), recalled_recs, rehydrated_toks, 0.0, recalled_stmts));
+        }
+
+        if !generate_answer {
+            let nlls = self.feed_tokens(&prompt_ids, capture_surprisals)?;
+            let nll_opt = (!nlls.is_empty()).then_some(nlls.as_slice());
+            self.gf
+                .commit_user_turn_memory(user_text, turn_start_true, timestamp_day, nll_opt, false)
+                .map_err(|e| format!("commit_turn_memory: {e}"))?;
+            return Ok((String::new(), recalled_recs, rehydrated_toks, 0.0, recalled_stmts));
+        }
+
+        // Feed all prompt tokens except the final one, then use `step_last_greedy` on the final token
+        // so we get the first answer token without duplicating any prompt token!
+        let split = prompt_ids.len() - 1;
+        let nlls = if split > 0 {
+            self.feed_tokens(&prompt_ids[..split], capture_surprisals)?
+        } else {
+            Vec::new()
+        };
+        let nll_opt = (!nlls.is_empty()).then_some(nlls.as_slice());
+        self.gf
+            .commit_user_turn_memory(user_text, turn_start_true, timestamp_day, nll_opt, false)
+            .map_err(|e| format!("commit_turn_memory: {e}"))?;
+
+        if self.slot0_pos + 2 >= self.frame_ctx {
+            self.compact_slot0()?;
+        }
+        let t_dec = Instant::now();
+        let mut cur_tok = prompt_ids[split];
+        let mut generated = Vec::with_capacity(max_new_tokens);
+
+        for _ in 0..max_new_tokens {
+            if self.slot0_pos + 2 >= self.frame_ctx {
+                self.compact_slot0()?;
+            }
+            let pos = self.slot0_pos;
+            let row = [Row {
+                slot: 0,
+                token: cur_tok,
+                position: pos as u32,
+            }];
+            let next_tok = self
+                .engine
+                .step_last_greedy(&row)
+                .map_err(|e| format!("decode step at pos {pos}: {e}"))?;
+
+            let (ks, vs) = Self::pull_slot_kv(
+                self.engine,
+                &self.bindings,
+                self.kv_heads,
+                self.head_dim,
+                0,
+                pos,
+                1,
+            )?;
+            self.gf
+                .session_mut()
+                .push_token(&ks[0], &vs[0], pos as f32, cur_tok);
+            self.slot0_pos += 1;
+            self.total_fed += 1;
+
+            if self.stop_ids.contains(&next_tok) {
+                // Close assistant turn cleanly in Slot 0 before next user turn.
+                if let Ok(close_ids) = self.tok.encode_marked("<|im_end|>\n") {
+                    let _ = self.feed_tokens(&close_ids, false);
+                }
+                break;
+            }
+            generated.push(next_tok);
+            cur_tok = next_tok;
+        }
+
+        let dec_secs = t_dec.elapsed().as_secs_f64().max(1e-6);
+        let tok_s = generated.len() as f64 / dec_secs;
+        let text = self.tok.decode(&generated).trim().to_string();
+        Ok((text, recalled_recs, rehydrated_toks, tok_s, recalled_stmts))
+    }
+}
+
+/// Builds a repeating neutral filler block of approximately `target_tokens` tokens.
+fn build_filler_turns(target_tokens: usize) -> Vec<String> {
+    let para = "Field log entry: atmospheric sensors recorded steady barometric readings across the northern ridge station. Solar array output remained within expected seasonal bands while battery cells balanced cleanly overnight. No maintenance alerts were triggered during routine telemetry checks.";
+    let para_tokens = 45usize;
+    let turns = (target_tokens / (para_tokens * 4)).max(1);
+    (0..turns)
+        .map(|i| format!("Day {} routine log #{i}. {para} {para} {para} {para}", 20 + i))
+        .collect()
+}
+
+fn main() -> Result<(), String> {
+    let args = Args::parse();
+    let (rotary_dim, rope_theta) =
+        read_rope_from_config(&args.model, args.rotary_dim, args.rope_theta);
+
+    eprintln!(
+        "gravfield-eval: model={} mode={:?} frame_ctx={} filler={} rotary={} theta={}",
+        args.model.display(),
+        args.mode,
+        args.frame_ctx,
+        args.filler_tokens,
+        rotary_dim,
+        rope_theta
+    );
+
+    let t_load = Instant::now();
+    let settings = tessera_frontend_settings::read();
+    let tok = Hf::open_dir(&args.model).map_err(|e| format!("tokenizer: {e}"))?;
+    let loaded = tessera_bundle::load_named(
+        &args.model,
+        [2, args.frame_ctx as u64],
+        &[],
+        Steps::Plain,
+        &Overrides::default(),
+        None,
+    )
+    .map_err(|e| format!("bundle load: {e}"))?;
+
+    let mut recipe = Recipe::default();
+    recipe.pins = loaded
+        .pins
+        .unwrap_or_else(|| Pins::all(BF16_FORM))
+        .default_native()
+        .kept(BF16_FORM);
+    recipe.config = loaded.config.clone();
+
+    let count = loaded.graph.weights.len() as u32;
+    let mut engine = Engine::open(loaded.graph, args.frame_ctx, &recipe, &settings)
+        .map_err(|e| format!("engine open: {e}"))?;
+    if let Some(ple) = loaded.ple {
+        let mut store = PleStore::open(ple).map_err(|e| format!("ple store: {e}"))?;
+        let _ = store.prewarm_direct();
+        engine.set_ple(store);
+    }
+    loaded
+        .weights
+        .load_engine(&mut engine, &Progress::default(), count)
+        .map_err(|e| format!("weight load: {e}"))?;
+
+    eprintln!(
+        "loaded on {} in {:.1}s (activations={}, kv={}, vram={:.2} GiB)",
+        engine.device(),
+        t_load.elapsed().as_secs_f64(),
+        engine.activations(),
+        engine.kept(),
+        engine.bytes() as f64 / (1024.0 * 1024.0 * 1024.0)
+    );
+
+    let gf_cfg = GravfieldConfig {
+        mode: args.mode,
+        rotary_dim,
+        rope_layout: RopeLayout::RotateHalf,
+        rope_theta,
+        anchor_cap: 128,
+        frame_span: args.frame_ctx.saturating_sub(129),
+        gist_cap: args.gist_cap,
+        recalled_cap: args.recalled_cap,
+        bridge_cap: args.bridge_cap,
+        window_cap: args.window_cap,
+        orbital_ram_budget_bytes: 64 * 1024,
+        ..GravfieldConfig::default()
+    };
+
+    let spill = std::env::temp_dir().join(format!("tessera_gravfield_{}.bin", args.mode as u32));
+    let gf = TesseraGravfield::from_graph_with_config(engine.graph(), gf_cfg, Some(&spill))
+        .map_err(|e| format!("gravfield init: {e}"))?;
+
+    eprintln!(
+        "discovered topology: {} global causal layers ({} kv_heads x {} dim), {} sliding layers, {} recurrent ops, {} shared global",
+        gf.topology().global_layers.len(),
+        gf.session().config().num_kv_heads,
+        gf.session().config().head_dim,
+        gf.topology().sliding_layers,
+        gf.topology().recurrent_ops,
+        gf.topology().shared_global_layers,
+    );
+
+    let mut driver = LiveDriver::new(
+        &mut engine,
+        &tok,
+        gf,
+        args.frame_ctx,
+        args.chunk_size,
+        "You are a concise, accurate assistant. Answer directly using facts from the conversation.",
+    )?;
+    driver.seed_anchor()?;
+
+    // Plant 3 classic long-context facts early in the conversation:
+    // 1. Exact needle passkey
+    // 2. 2-hop variable tracking chain
+    // 3. Initial water heater quote (later superseded!)
+    let t_eval = Instant::now();
+    driver.run_turn(
+        "Please remember this exact vault passkey: AMBER-FALCON-7491. Also record VAR_ALPHA = 84927.",
+        1,
+        0,
+        args.capture_surprisals,
+        false,
+        false,
+    )?;
+    driver.run_turn(
+        "Water heater quote: $1,100 from Acme Heating. Also for tracking, VAR_BETA = VAR_ALPHA and VAR_GAMMA = VAR_BETA.",
+        3,
+        0,
+        args.capture_surprisals,
+        false,
+        false,
+    )?;
+
+    // Stream filler well beyond the fixed physical KV buffer (`args.frame_ctx`).
+    let filler_turns = build_filler_turns(args.filler_tokens);
+    let mid = filler_turns.len() / 2;
+    for (idx, turn) in filler_turns.iter().enumerate() {
+        driver.run_turn(turn, 20 + idx as i32, 0, false, false, false)?;
+        if idx == mid {
+            driver.run_turn(
+                "Update on the water heater quote: $1,425 from Bluestone Plumbing and they can install it Monday.",
+                180,
+                0,
+                args.capture_surprisals,
+                false,
+                false,
+            )?;
+        }
+    }
+
+    let queries = [
+        ("needle", "What is the exact vault passkey?", "AMBER-FALCON-7491"),
+        ("multihop_vt", "What numeric value does VAR_GAMMA equal?", "84927"),
+        ("supersede_current", "What did the updated water heater quote end up costing?", "1,425"),
+        ("supersede_history", "What was the water heater quote originally before the update?", "1,100"),
+    ];
+
+    let mut passed = 0usize;
+    let mut total_q = 0usize;
+
+    println!(
+        "\n=== LIVE R9700 GRAVFIELD EVAL ({:?}, thinking={}) ===",
+        args.mode, args.thinking
+    );
+    for (name, q, expected) in queries {
+        if args.bench != "all" && args.bench != name {
+            continue;
+        }
+        total_q += 1;
+        let (ans, recs, rtoks, dec_tok_s, recalled_stmts) =
+            driver.run_turn(q, 365, args.max_new_tokens, false, true, args.thinking)?;
+        let visible_ans = ans
+            .split("</think>")
+            .last()
+            .unwrap_or(&ans)
+            .trim()
+            .to_string();
+        let ok = visible_ans.contains(expected)
+            || visible_ans
+                .replace(',', "")
+                .contains(&expected.replace(',', ""));
+        if ok {
+            passed += 1;
+        }
+        println!(
+            "[{:4}] {name:18} | recalled={recs} ({rtoks:3} kv toks) | dec={dec_tok_s:5.1} tok/s | ans={:?}",
+            if ok { "PASS" } else { "MISS" },
+            visible_ans
+        );
+        if !recalled_stmts.is_empty() {
+            println!("       delivered: {recalled_stmts:?}");
+        }
+    }
+
+    let st = driver.gf.stats();
+    let total_secs = t_eval.elapsed().as_secs_f64();
+    let full_kv_mb = (st.true_len as f64 * driver.kv_len() as f64 * 4.0) / (1024.0 * 1024.0);
+    println!(
+        "SUMMARY | mode={:?} | score={passed}/{total_q} | true_tokens={} | physical_ctx={} | compactions={} (compact_time={:.2}s) | field_resident={:.2} MB (full_kv_equiv={:.2} MB) | orbital_records={} (ram={:.1} KB, disk={:.1} KB) | wall={:.1}s",
+        args.mode,
+        st.true_len,
+        args.frame_ctx,
+        driver.compactions,
+        driver.compact_secs,
+        st.field_resident_bytes_fp16 as f64 / (1024.0 * 1024.0),
+        full_kv_mb,
+        st.orbital_records,
+        st.orbital_ram_bytes as f64 / 1024.0,
+        st.orbital_disk_bytes as f64 / 1024.0,
+        total_secs,
+    );
+
+    let _ = std::fs::remove_file(&spill);
+    Ok(())
+}

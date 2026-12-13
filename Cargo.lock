@@ -2970,6 +2970,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-gravfield-eval"
+version = "0.1.0"
+dependencies = [
+ "gravfield-core",
+ "serde_json",
+ "tessera-bundle",
+ "tessera-device-grid",
+ "tessera-engine",
+ "tessera-engine-settings",
+ "tessera-frontend-settings",
+ "tessera-gravfield",
+ "tessera-lower",
+ "tessera-run",
+ "tessera-run-device",
+ "tessera-tokenize",
+]
+
+[[package]]
 name = "tessera-guest"
 version = "0.1.0"
 dependencies = [

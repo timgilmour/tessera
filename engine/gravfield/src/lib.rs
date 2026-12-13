@@ -295,8 +295,32 @@ impl TesseraGravfield {
         )
     }
 
+    pub fn from_graph_with_config(
+        graph: &Graph,
+        mut cfg: GravfieldConfig,
+        spill_path: Option<&Path>,
+    ) -> Result<Self, SessionInitError> {
+        let topology = discover_global_layers(graph);
+        cfg.num_global_layers = topology.global_layers.len().max(1);
+        if let Some(first) = topology.global_layers.first() {
+            cfg.num_kv_heads = first.num_kv_heads;
+            cfg.head_dim = first.head_dim;
+            cfg.rotary_dim = cfg.rotary_dim.min(first.head_dim) & !1usize;
+        }
+        let session = GravfieldSession::new(cfg, spill_path)?;
+        Ok(Self { topology, session })
+    }
+
     pub fn materialize_layer_head(&self, global_layer: usize, kv_head: usize) -> MaterializedFrame {
         self.session.materialize_head(global_layer, kv_head)
+    }
+
+    pub fn materialize_layer_head_dense(
+        &self,
+        global_layer: usize,
+        kv_head: usize,
+    ) -> MaterializedFrame {
+        self.session.materialize_head_dense(global_layer, kv_head)
     }
 
     pub fn stats(&self) -> SessionStats {
