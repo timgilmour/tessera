@@ -21,6 +21,7 @@ use tessera_tokenize::hf::Hf;
 struct Args {
     model: PathBuf,
     mode: OperatingMode,
+    full_kv: bool,
     frame_ctx: usize,
     filler_tokens: usize,
     chunk_size: usize,
@@ -42,6 +43,7 @@ impl Args {
         let mut a = Self {
             model: PathBuf::from("/mnt/fast/models/tessera/qwen3.8-27b-exlr8-bit235"),
             mode: OperatingMode::FieldAndOrbital,
+            full_kv: false,
             frame_ctx: 1536,
             filler_tokens: 4096,
             chunk_size: 384,
@@ -66,12 +68,25 @@ impl Args {
                     i += 2;
                 }
                 "--mode" if i + 1 < raw.len() => {
-                    a.mode = match raw[i + 1].as_str() {
-                        "field-orbital" | "full-sgf" => OperatingMode::FieldAndOrbital,
-                        "field-only" => OperatingMode::FieldOnly,
-                        "streaming" => OperatingMode::StreamingBaseline,
-                        other => panic!("unknown --mode `{other}` (use field-orbital|field-only|streaming)"),
-                    };
+                    match raw[i + 1].as_str() {
+                        "field-orbital" | "full-sgf" => {
+                            a.mode = OperatingMode::FieldAndOrbital;
+                            a.full_kv = false;
+                        }
+                        "field-only" => {
+                            a.mode = OperatingMode::FieldOnly;
+                            a.full_kv = false;
+                        }
+                        "streaming" => {
+                            a.mode = OperatingMode::StreamingBaseline;
+                            a.full_kv = false;
+                        }
+                        "full-kv" | "vanilla" => {
+                            a.mode = OperatingMode::StreamingBaseline;
+                            a.full_kv = true;
+                        }
+                        other => panic!("unknown --mode `{other}` (use field-orbital|field-only|streaming|full-kv)"),
+                    }
                     i += 2;
                 }
                 "--frame-ctx" if i + 1 < raw.len() => {
@@ -158,6 +173,7 @@ struct LiveDriver<'a> {
     engine: &'a mut Engine,
     tok: &'a Hf,
     gf: TesseraNarmer,
+    full_kv: bool,
     bindings: Vec<GlobalLayerBinding>,
     kv_heads: usize,
     head_dim: usize,
@@ -181,6 +197,7 @@ impl<'a> LiveDriver<'a> {
         engine: &'a mut Engine,
         tok: &'a Hf,
         gf: TesseraNarmer,
+        full_kv: bool,
         frame_ctx: usize,
         chunk_size: usize,
         system_prompt: &str,
@@ -205,6 +222,7 @@ impl<'a> LiveDriver<'a> {
             engine,
             tok,
             gf,
+            full_kv,
             bindings,
             kv_heads,
             head_dim,
@@ -276,17 +294,19 @@ impl<'a> LiveDriver<'a> {
         self.engine
             .prefill_rows_only(&rows)
             .map_err(|e| format!("anchor prefill: {e}"))?;
-        let (ks, vs) = Self::pull_slot_kv(
-            self.engine,
-            &self.bindings,
-            self.kv_heads,
-            self.head_dim,
-            0,
-            0,
-            anchor_ids.len(),
-        )?;
-        for (i, (k, v)) in ks.iter().zip(vs.iter()).enumerate() {
-            self.gf.session_mut().push_anchor_token(k, v, i as f32);
+        if !self.full_kv {
+            let (ks, vs) = Self::pull_slot_kv(
+                self.engine,
+                &self.bindings,
+                self.kv_heads,
+                self.head_dim,
+                0,
+                0,
+                anchor_ids.len(),
+            )?;
+            for (i, (k, v)) in ks.iter().zip(vs.iter()).enumerate() {
+                self.gf.session_mut().push_anchor_token(k, v, i as f32);
+            }
         }
         self.slot0_pos = anchor_ids.len();
         self.total_fed = anchor_ids.len() as u64;
@@ -344,10 +364,12 @@ impl<'a> LiveDriver<'a> {
         let mut offset = 0usize;
 
         while offset < tokens.len() {
-            // Compact before overflowing the physical fixed KV buffer.
-            let headroom = self.frame_ctx.saturating_sub(self.slot0_pos + 16);
-            if headroom < self.chunk_size.min(tokens.len() - offset) {
-                self.compact_slot0()?;
+            if !self.full_kv {
+                // Compact before overflowing the physical fixed KV buffer.
+                let headroom = self.frame_ctx.saturating_sub(self.slot0_pos + 16);
+                if headroom < self.chunk_size.min(tokens.len() - offset) {
+                    self.compact_slot0()?;
+                }
             }
             let avail = self.frame_ctx.saturating_sub(self.slot0_pos + 1).max(1);
             let take = (tokens.len() - offset).min(self.chunk_size).min(avail);
@@ -364,7 +386,7 @@ impl<'a> LiveDriver<'a> {
                 })
                 .collect();
 
-            if capture_nll {
+            if capture_nll && !self.full_kv {
                 let (_, nlls) = self
                     .engine
                     .prefill_with_surprisals(&rows)
@@ -376,22 +398,24 @@ impl<'a> LiveDriver<'a> {
                     .map_err(|e| format!("prefill_rows_only: {e}"))?;
             }
 
-            let (ks, vs) = Self::pull_slot_kv(
-                self.engine,
-                &self.bindings,
-                self.kv_heads,
-                self.head_dim,
-                0,
-                start_pos,
-                take,
-            )?;
-            for i in 0..take {
-                self.gf.session_mut().push_token(
-                    &ks[i],
-                    &vs[i],
-                    (start_pos + i) as f32,
-                    slice[i],
-                );
+            if !self.full_kv {
+                let (ks, vs) = Self::pull_slot_kv(
+                    self.engine,
+                    &self.bindings,
+                    self.kv_heads,
+                    self.head_dim,
+                    0,
+                    start_pos,
+                    take,
+                )?;
+                for i in 0..take {
+                    self.gf.session_mut().push_token(
+                        &ks[i],
+                        &vs[i],
+                        (start_pos + i) as f32,
+                        slice[i],
+                    );
+                }
             }
 
             self.slot0_pos += take;
@@ -490,7 +514,7 @@ impl<'a> LiveDriver<'a> {
         Ok((prep.recalled_jobs.len(), injected, recalled_stmts))
     }
 
-    /// Runs a complete user turn: Slot-1 orbital recall -> feed user prompt -> commit orbital memory -> greedy decode.
+    /// Runs a complete user turn: Slot-1 orbital recall -> feed user prompt -> commit orbital memory -> zero-copy GPU decode.
     fn run_turn(
         &mut self,
         user_text: &str,
@@ -499,11 +523,17 @@ impl<'a> LiveDriver<'a> {
         capture_surprisals: bool,
         generate_answer: bool,
         thinking: bool,
-    ) -> Result<(String, usize, usize, f64, Vec<String>), String> {
-        let (recalled_recs, rehydrated_toks, recalled_stmts) = if generate_answer {
+    ) -> Result<(String, usize, usize, f64, f64, Vec<String>), String> {
+        let t_reh = Instant::now();
+        let (recalled_recs, rehydrated_toks, recalled_stmts) = if generate_answer && !self.full_kv {
             self.prepare_turn_with_slot1_rehydration(user_text)?
         } else {
             (0, 0, Vec::new())
+        };
+        let rehydrate_ms = if generate_answer && !self.full_kv {
+            t_reh.elapsed().as_secs_f64() * 1000.0
+        } else {
+            0.0
         };
 
         let turn_start_true = self.total_fed;
@@ -518,16 +548,18 @@ impl<'a> LiveDriver<'a> {
         };
         let prompt_ids = self.tok.encode_marked(&wrapped).map_err(|e| e.to_string())?;
         if prompt_ids.is_empty() {
-            return Ok((String::new(), recalled_recs, rehydrated_toks, 0.0, recalled_stmts));
+            return Ok((String::new(), recalled_recs, rehydrated_toks, 0.0, rehydrate_ms, recalled_stmts));
         }
 
         if !generate_answer {
             let nlls = self.feed_tokens(&prompt_ids, capture_surprisals)?;
-            let nll_opt = (!nlls.is_empty()).then_some(nlls.as_slice());
-            self.gf
-                .commit_user_turn_memory(user_text, turn_start_true, timestamp_day, nll_opt, false)
-                .map_err(|e| format!("commit_turn_memory: {e}"))?;
-            return Ok((String::new(), recalled_recs, rehydrated_toks, 0.0, recalled_stmts));
+            if !self.full_kv {
+                let nll_opt = (!nlls.is_empty()).then_some(nlls.as_slice());
+                self.gf
+                    .commit_user_turn_memory(user_text, turn_start_true, timestamp_day, nll_opt, false)
+                    .map_err(|e| format!("commit_turn_memory: {e}"))?;
+            }
+            return Ok((String::new(), recalled_recs, rehydrated_toks, 0.0, rehydrate_ms, recalled_stmts));
         }
 
         // Feed all prompt tokens except the final one, then use `step_last_greedy` on the final token
@@ -538,20 +570,51 @@ impl<'a> LiveDriver<'a> {
         } else {
             Vec::new()
         };
-        let nll_opt = (!nlls.is_empty()).then_some(nlls.as_slice());
-        self.gf
-            .commit_user_turn_memory(user_text, turn_start_true, timestamp_day, nll_opt, false)
-            .map_err(|e| format!("commit_turn_memory: {e}"))?;
-
-        if self.slot0_pos + 2 >= self.frame_ctx {
-            self.compact_slot0()?;
+        if !self.full_kv {
+            let nll_opt = (!nlls.is_empty()).then_some(nlls.as_slice());
+            self.gf
+                .commit_user_turn_memory(user_text, turn_start_true, timestamp_day, nll_opt, false)
+                .map_err(|e| format!("commit_turn_memory: {e}"))?;
+            // Ensure full headroom for zero-copy GPU decode across the entire answer.
+            if self.slot0_pos + max_new_tokens + 8 >= self.frame_ctx {
+                self.compact_slot0()?;
+            }
         }
+
+        let gen_start_pos = self.slot0_pos;
+        let mut fed_decode_tokens = Vec::with_capacity(max_new_tokens + 1);
         let t_dec = Instant::now();
         let mut cur_tok = prompt_ids[split];
         let mut generated = Vec::with_capacity(max_new_tokens);
 
         for _ in 0..max_new_tokens {
             if self.slot0_pos + 2 >= self.frame_ctx {
+                if self.full_kv {
+                    break;
+                }
+                // Flush pending batch before compacting mid-decode if ever needed.
+                if !fed_decode_tokens.is_empty() {
+                    let count = fed_decode_tokens.len();
+                    let batch_start = self.slot0_pos - count;
+                    let (ks, vs) = Self::pull_slot_kv(
+                        self.engine,
+                        &self.bindings,
+                        self.kv_heads,
+                        self.head_dim,
+                        0,
+                        batch_start,
+                        count,
+                    )?;
+                    for (i, &tok_id) in fed_decode_tokens.iter().enumerate() {
+                        self.gf.session_mut().push_token(
+                            &ks[i],
+                            &vs[i],
+                            (batch_start + i) as f32,
+                            tok_id,
+                        );
+                    }
+                    fed_decode_tokens.clear();
+                }
                 self.compact_slot0()?;
             }
             let pos = self.slot0_pos;
@@ -565,26 +628,11 @@ impl<'a> LiveDriver<'a> {
                 .step_last_greedy(&row)
                 .map_err(|e| format!("decode step at pos {pos}: {e}"))?;
 
-            let (ks, vs) = Self::pull_slot_kv(
-                self.engine,
-                &self.bindings,
-                self.kv_heads,
-                self.head_dim,
-                0,
-                pos,
-                1,
-            )?;
-            self.gf
-                .session_mut()
-                .push_token(&ks[0], &vs[0], pos as f32, cur_tok);
+            fed_decode_tokens.push(cur_tok);
             self.slot0_pos += 1;
             self.total_fed += 1;
 
             if self.stop_ids.contains(&next_tok) {
-                // Close assistant turn cleanly in Slot 0 before next user turn.
-                if let Ok(close_ids) = self.tok.encode_marked("<|im_end|>\n") {
-                    let _ = self.feed_tokens(&close_ids, false);
-                }
                 break;
             }
             generated.push(next_tok);
@@ -593,8 +641,39 @@ impl<'a> LiveDriver<'a> {
 
         let dec_secs = t_dec.elapsed().as_secs_f64().max(1e-6);
         let tok_s = generated.len() as f64 / dec_secs;
+
+        // Batch-absorb generated tokens after decode completes (zero per-token PCIe tax).
+        if !self.full_kv && !fed_decode_tokens.is_empty() {
+            let count = fed_decode_tokens.len();
+            let batch_start = self.slot0_pos - count;
+            let _ = gen_start_pos;
+            let (ks, vs) = Self::pull_slot_kv(
+                self.engine,
+                &self.bindings,
+                self.kv_heads,
+                self.head_dim,
+                0,
+                batch_start,
+                count,
+            )?;
+            for (i, &tok_id) in fed_decode_tokens.iter().enumerate() {
+                self.gf.session_mut().push_token(
+                    &ks[i],
+                    &vs[i],
+                    (batch_start + i) as f32,
+                    tok_id,
+                );
+            }
+        }
+        // Close assistant turn cleanly in Slot 0 before next user turn.
+        if let Ok(close_ids) = self.tok.encode_marked("<|im_end|>\n")
+            && self.slot0_pos + close_ids.len() + 2 < self.frame_ctx
+        {
+            let _ = self.feed_tokens(&close_ids, false);
+        }
+
         let text = self.tok.decode(&generated).trim().to_string();
-        Ok((text, recalled_recs, rehydrated_toks, tok_s, recalled_stmts))
+        Ok((text, recalled_recs, rehydrated_toks, tok_s, rehydrate_ms, recalled_stmts))
     }
 }
 
@@ -618,10 +697,18 @@ fn main() -> Result<(), String> {
     let (rotary_dim, rope_theta) =
         read_rope_from_config(&args.model, args.rotary_dim, args.rope_theta);
 
+    let mode_label = if args.full_kv {
+        "FullKvBaseline".to_string()
+    } else {
+        format!("{:?}", args.mode)
+    };
+    let n_slots: u64 = if args.full_kv { 1 } else { 2 };
+
     eprintln!(
-        "narmer-eval: model={} mode={:?} frame_ctx={} filler={} rotary={} theta={}",
+        "narmer-eval: model={} mode={} slots={} frame_ctx={} filler={} rotary={} theta={}",
         args.model.display(),
-        args.mode,
+        mode_label,
+        n_slots,
         args.frame_ctx,
         args.filler_tokens,
         rotary_dim,
@@ -633,7 +720,7 @@ fn main() -> Result<(), String> {
     let tok = Hf::open_dir(&args.model).map_err(|e| format!("tokenizer: {e}"))?;
     let loaded = tessera_bundle::load_named(
         &args.model,
-        [2, args.frame_ctx as u64],
+        [n_slots, args.frame_ctx as u64],
         &[],
         Steps::Plain,
         &Overrides::default(),
@@ -704,6 +791,7 @@ fn main() -> Result<(), String> {
         &mut engine,
         &tok,
         gf,
+        args.full_kv,
         args.frame_ctx,
         args.chunk_size,
         "You are a concise, accurate assistant. Answer directly using facts from the conversation.",
@@ -786,17 +874,18 @@ fn main() -> Result<(), String> {
     let mut total_q = 0usize;
     let mut task_rows = Vec::new();
     let mut dec_speeds = Vec::new();
+    let mut reh_ms_list = Vec::new();
 
     println!(
-        "\n=== LIVE R9700 NARMER EVAL ({:?}, thinking={}) ===",
-        args.mode, args.thinking
+        "\n=== LIVE R9700 NARMER EVAL ({mode_label}, thinking={}) ===",
+        args.thinking
     );
     for (name, q, expected) in queries {
         if args.bench != "all" && args.bench != name {
             continue;
         }
         total_q += 1;
-        let (ans, recs, rtoks, dec_tok_s, recalled_stmts) =
+        let (ans, recs, rtoks, dec_tok_s, reh_ms, recalled_stmts) =
             driver.run_turn(q, 365, args.max_new_tokens, false, true, args.thinking)?;
         let visible_ans = ans
             .split("</think>")
@@ -812,8 +901,9 @@ fn main() -> Result<(), String> {
             passed += 1;
         }
         dec_speeds.push(dec_tok_s);
+        reh_ms_list.push(reh_ms);
         println!(
-            "[{:4}] {name:18} | recalled={recs} ({rtoks:3} kv toks) | dec={dec_tok_s:5.1} tok/s | ans={:?}",
+            "[{:4}] {name:18} | recalled={recs} ({rtoks:3} kv toks, {reh_ms:5.1} ms) | dec={dec_tok_s:6.1} tok/s | ans={:?}",
             if ok { "PASS" } else { "MISS" },
             visible_ans
         );
@@ -828,37 +918,42 @@ fn main() -> Result<(), String> {
             "pass": ok,
             "recalled_records": recs,
             "rehydrated_kv_tokens": rtoks,
+            "rehydrate_ms": (reh_ms * 10.0).round() / 10.0,
             "decode_tok_s": (dec_tok_s * 10.0).round() / 10.0,
             "delivered": recalled_stmts,
         }));
     }
 
     let st = driver.gf.stats();
+    let true_tokens = if args.full_kv { driver.total_fed } else { st.true_len };
     let total_secs = t_eval.elapsed().as_secs_f64();
-    let full_kv_mb = (st.true_len as f64 * driver.kv_len() as f64 * 4.0) / (1024.0 * 1024.0);
-    let field_mb = st.field_resident_bytes_fp16 as f64 / (1024.0 * 1024.0);
+    let full_kv_mb = (true_tokens as f64 * driver.kv_len() as f64 * 4.0) / (1024.0 * 1024.0);
+    let field_mb = if args.full_kv {
+        full_kv_mb
+    } else {
+        st.field_resident_bytes_fp16 as f64 / (1024.0 * 1024.0)
+    };
     let avg_dec = if dec_speeds.is_empty() {
         0.0
     } else {
         dec_speeds.iter().sum::<f64>() / dec_speeds.len() as f64
     };
+    let avg_reh_ms = if reh_ms_list.is_empty() {
+        0.0
+    } else {
+        reh_ms_list.iter().sum::<f64>() / reh_ms_list.len() as f64
+    };
     let vram_gib = driver.engine.bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
 
     println!(
-        "SUMMARY | mode={:?} | score={passed}/{total_q} | true_tokens={} | physical_ctx={} | compactions={} (compact_time={:.2}s) | field_resident={:.2} MB (full_kv_equiv={:.2} MB, {:.1}x) | orbital_records={} (ram={:.1} KB, disk={:.1} KB) | dec_avg={:.1} tok/s | wall={:.1}s",
-        args.mode,
-        st.true_len,
+        "SUMMARY | mode={mode_label} | score={passed}/{total_q} | true_tokens={true_tokens} | physical_ctx={} | vram={vram_gib:.2} GiB | compactions={} (compact_time={:.2}s) | field_resident={field_mb:.2} MB (full_kv_equiv={full_kv_mb:.2} MB, {:.1}x) | orbital_records={} (ram={:.1} KB, disk={:.1} KB) | reh_avg={avg_reh_ms:.1} ms | dec_avg={avg_dec:.1} tok/s | wall={total_secs:.1}s",
         args.frame_ctx,
         driver.compactions,
         driver.compact_secs,
-        field_mb,
-        full_kv_mb,
         if field_mb > 0.0 { full_kv_mb / field_mb } else { 0.0 },
         st.orbital_records,
         st.orbital_ram_bytes as f64 / 1024.0,
         st.orbital_disk_bytes as f64 / 1024.0,
-        avg_dec,
-        total_secs,
     );
 
     if let Some(ref out_path) = args.out_json {
@@ -871,10 +966,10 @@ fn main() -> Result<(), String> {
         let record = serde_json::json!({
             "model": args.model.file_name().and_then(|s| s.to_str()).unwrap_or("unknown"),
             "device": driver.engine.device(),
-            "mode": format!("{:?}", args.mode),
+            "mode": mode_label,
             "thinking": args.thinking,
             "target_filler_tokens": args.filler_tokens,
-            "true_tokens": st.true_len,
+            "true_tokens": true_tokens,
             "physical_ctx": args.frame_ctx,
             "vram_gib": (vram_gib * 100.0).round() / 100.0,
             "field_resident_mb": (field_mb * 100.0).round() / 100.0,
@@ -885,6 +980,7 @@ fn main() -> Result<(), String> {
             "orbital_records": st.orbital_records,
             "orbital_ram_kb": ((st.orbital_ram_bytes as f64 / 1024.0) * 10.0).round() / 10.0,
             "orbital_disk_kb": ((st.orbital_disk_bytes as f64 / 1024.0) * 10.0).round() / 10.0,
+            "rehydrate_ms_avg": (avg_reh_ms * 10.0).round() / 10.0,
             "decode_tok_s_avg": (avg_dec * 10.0).round() / 10.0,
             "wall_secs": (total_secs * 10.0).round() / 10.0,
             "passed": passed,
