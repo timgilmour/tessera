@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "engine/codecs/*",
     "engine/engine",
+    "engine/gravfield",
     "engine/hooks",
     "engine/gpu/*",
     "engine/ir/*",
@@ -64,6 +65,7 @@ tessera-codegen = { path = "engine/plan/codegen" }
 tessera-engine-comm = { path = "engine/plan/comm" }
 tessera-engine-hooks = { path = "engine/hooks" }
 tessera-engine = { path = "engine/engine" }
+tessera-gravfield = { path = "engine/gravfield" }
 tessera-engine-settings = { path = "engine/settings" }
 tessera-frontend-comm = { path = "frontend/comm" }
 tessera-frontend-settings = { path = "frontend/settings" }

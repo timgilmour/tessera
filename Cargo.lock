@@ -802,6 +802,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "gravfield-core"
+version = "0.1.0"
+
+[[package]]
+name = "gravfield-gpu"
+version = "0.1.0"
+dependencies = [
+ "gravfield-core",
+]
+
+[[package]]
 name = "graviola"
 version = "0.4.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2947,6 +2958,15 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "tessera-gravfield"
+version = "0.1.0"
+dependencies = [
+ "gravfield-core",
+ "gravfield-gpu",
+ "tessera-graph",
 ]
 
 [[package]]
