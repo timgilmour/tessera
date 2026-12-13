@@ -24,7 +24,7 @@ use tessera_tasks::loopguard::Spec as LoopGuard;
 /// The flags for `Options::flag` and `Options::switch`.
 pub fn flags() -> String {
     let head = "[--host <addr>] [--port <n>] [--port-file <path>] [--max-model-len <tokens>] [--slots <n>] \
-[--max-batch-rows <n>] [--layers <n>] [--kv-dtype <f32|bf16|fp8|int4|nvfp4>] [--head-dtype <form>] [--dtype <spot>=<dtype>]... [--shape <kernel>:<knob>=<n>[,rows=<first>..<last>][,chip=<arch>]]... [--overlay <spec>]... [--lora <spec>]... [--kv-cache-tokens <tokens>] [--kv-store <spec>]... [--kv-keep <system|sessions|all>] [--kv-system-after <n>] [--loop-guard <spec>]... [--served-model-name <name>] [--default-reasoning-effort <effort>] [--default-thinking-budget <tokens>] [--sampling-defaults <model|greedy>]";
+[--max-batch-rows <n>] [--layers <n>] [--kv-dtype <f32|bf16|fp8|int4|nvfp4>] [--gravfield <field-orbital|field-only|streaming>] [--head-dtype <form>] [--dtype <spot>=<dtype>]... [--shape <kernel>:<knob>=<n>[,rows=<first>..<last>][,chip=<arch>]]... [--overlay <spec>]... [--lora <spec>]... [--kv-cache-tokens <tokens>] [--kv-store <spec>]... [--kv-keep <system|sessions|all>] [--kv-system-after <n>] [--loop-guard <spec>]... [--served-model-name <name>] [--default-reasoning-effort <effort>] [--default-thinking-budget <tokens>] [--sampling-defaults <model|greedy>]";
     let tail = "[--max-connections <n>] [--api-key <key>] [--cors-origin <origin>] [--reject-unknown-fields] [--require-favored] [--explain-lowering] [--require-fast-path] [--allow-weight-streaming] [--stage-weights] [--reads <cached|direct|mmap>] [--read-threads <n>] [--no-host-embed] [--trust-chat-template] [--attic] [--kernel-cache <dir|off>] \
 [--priority <n>] [--swap-quantum <x>] [--also <model and its flags>]...";
     format!("{head} {} {tail}", task::usage())
@@ -44,6 +44,8 @@ pub struct Options {
     pub max_batch_rows: Option<usize>,
     /// Optional KV cache form: f32, bf16, fp8, int4 or nvfp4.
     pub kv_dtype: Option<String>,
+    /// Optional gravfield fixed-memory KV mode: `field-orbital`, `field-only`, or `streaming`.
+    pub gravfield: Option<String>,
     /// Optional lm_head weight form override (for example int4_g32, mxfp8, q8_0).
     pub head_dtype: Option<String>,
     /// Dtype overrides by spot, after the recipe's.
@@ -135,6 +137,7 @@ impl Default for Options {
             slots: 4,
             max_batch_rows: None,
             kv_dtype: None,
+            gravfield: None,
             head_dtype: None,
             dtypes: Vec::new(),
             shapes: Default::default(),
@@ -250,6 +253,21 @@ impl Options {
                         return None;
                     }
                     self.kv_dtype = Some(form.name().into());
+                }
+            }
+            "--gravfield" => {
+                if !matches!(
+                    value.as_str(),
+                    "field-orbital" | "field-only" | "streaming"
+                ) {
+                    return None;
+                }
+                self.gravfield = Some(value);
+                if self.kv_dtype.is_none() {
+                    self.kv_dtype = Some("bf16".into());
+                }
+                if self.slots < 2 {
+                    self.slots = 2;
                 }
             }
             "--head-dtype" => {

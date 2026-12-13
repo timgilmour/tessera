@@ -327,6 +327,8 @@ TESSERA_FN void flash_rel_bias(float (&rb)[16u][W], flash_f32x8 sc[NT_K], const 
         bool seen = r.active && (all_in || (kp < k_end && kp >= r.from && kp < r.to));
         if (!seen) {
             rb[col16][k_off] = FLASH_FLOOR;
+        } else if (rel_mode == 3u && kp < rel_win) {
+            rb[col16][k_off] += rel_a[kp] * FLASH_LOG2E;
         } else if (kp <= r.pos && (r.pos - kp) < rel_win) {
             float add = (rel_mode == 0u)
                 ? (rel_a[r.list * rel_win + (r.pos - kp)] * FLASH_LOG2E)

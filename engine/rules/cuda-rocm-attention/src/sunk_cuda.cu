@@ -237,7 +237,7 @@ TESSERA_FN CsSpan cs_pass_span(
         sm.pos_s[tid] = p; sm.from_s[tid] = mine ? rf : 0u; sm.to_s[tid] = mine ? rt : 0u;
     }
     __syncthreads();
-    CsSpan sp = {keys, 0u, 0, (rel_mode > 0u) && (rel_win > 0u), keys, 0u, 0u, 0xffffffffu};
+    CsSpan sp = {keys, 0u, 0, (rel_mode == 1u || rel_mode == 2u) && (rel_win > 0u), keys, 0u, 0u, 0xffffffffu};
     bool have_p = false;
     for (u32 r = 0u; r < CS_BQ; r++) {
         u32 rf = sm.from_s[r], rt = sm.to_s[r];
@@ -606,12 +606,22 @@ TESSERA_FN void cs_attend_slot(
 #pragma unroll
                             for (u32 e = 0u; e < 2u; e++) {
                                 u32 kp = k0 + nt * 8u + (l << 1u) + e;
-                                if (sc[nt][e] > CS_CUT && kp <= pos0 && (pos0 - kp) < rel_win)
-                                    sc[nt][e] += (rel_mode == 0u) ? (rel_a[list0 * rel_win + (pos0 - kp)] * CS_LOG2E)
-                                                                  : cs_rel_dot(rel_a, rel_b, list0 * CS_RD, pos0 - kp, rel_mode);
-                                if (sc[nt][2u + e] > CS_CUT && kp <= pos1 && (pos1 - kp) < rel_win)
-                                    sc[nt][2u + e] += (rel_mode == 0u) ? (rel_a[list1 * rel_win + (pos1 - kp)] * CS_LOG2E)
-                                                                       : cs_rel_dot(rel_a, rel_b, list1 * CS_RD, pos1 - kp, rel_mode);
+                                if (sc[nt][e] > CS_CUT && kp <= pos0) {
+                                    if (rel_mode == 3u && kp < rel_win) {
+                                        sc[nt][e] += rel_a[kp] * CS_LOG2E;
+                                    } else if ((pos0 - kp) < rel_win) {
+                                        sc[nt][e] += (rel_mode == 0u) ? (rel_a[list0 * rel_win + (pos0 - kp)] * CS_LOG2E)
+                                                                      : cs_rel_dot(rel_a, rel_b, list0 * CS_RD, pos0 - kp, rel_mode);
+                                    }
+                                }
+                                if (sc[nt][2u + e] > CS_CUT && kp <= pos1) {
+                                    if (rel_mode == 3u && kp < rel_win) {
+                                        sc[nt][2u + e] += rel_a[kp] * CS_LOG2E;
+                                    } else if ((pos1 - kp) < rel_win) {
+                                        sc[nt][2u + e] += (rel_mode == 0u) ? (rel_a[list1 * rel_win + (pos1 - kp)] * CS_LOG2E)
+                                                                           : cs_rel_dot(rel_a, rel_b, list1 * CS_RD, pos1 - kp, rel_mode);
+                                    }
+                                }
                             }
                         }
                     }
@@ -914,7 +924,7 @@ TESSERA_FN void cs_sunk_body(
         }
     }
     u32 r_a[4] = {0u, 0u, 0u, 0u};
-    if (rel_mode > 0u) {
+    if (rel_mode == 1u || rel_mode == 2u) {
         u32 c0 = l << 1u, c1 = c0 + 8u;
         if (row0 < rows) {
             const float* rp = rel_a + (u64(row0) * heads + hq) * CS_RD;

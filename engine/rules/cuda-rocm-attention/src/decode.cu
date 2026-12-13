@@ -200,15 +200,16 @@ TESSERA_FN void dec_score_k(
     u32 gqa, u32 heads, u32 rel_win, u32 rel_mode, u32 lane,
     float m_g[GC], float l_g[GC], float corr_g[GC], float wt_g[GC]) {
     bool has_rel = (rel_win > 0u) && (t <= pos) && ((pos - t) < rel_win);
+    bool rel_factor = has_rel && (rel_mode == 1u || rel_mode == 2u);
     u32 dist = pos - t;
-    float kb = (has_rel && rel_mode > 0u && lane < DEC_REL_DIM)
+    float kb = (rel_factor && lane < DEC_REL_DIM)
         ? dec_rel_kb(rel_b, dist, rel_mode, lane) : 0.0f;
     #pragma unroll
     for (u32 g = 0u; g < GC; g++) {
         corr_g[g] = 1.0f;
         wt_g[g] = 0.0f;
         if (g < gn) {
-            float dot = (has_rel && rel_mode > 0u) ? (rv[g] * kb) : 0.0f;
+            float dot = rel_factor ? (rv[g] * kb) : 0.0f;
             #pragma unroll
             for (u32 c = 0u; c < NC; c++) {
                 #pragma unroll
@@ -220,6 +221,8 @@ TESSERA_FN void dec_score_k(
             if (has_rel && rel_mode == 0u) {
                 u64 list = u64(row) * heads + u64(kvh * gqa + g0 + g);
                 score += rel_a[list * rel_win + dist] * DEC_LOG2E;
+            } else if (rel_mode == 3u && t < rel_win) {
+                score += rel_a[t] * DEC_LOG2E;
             }
             bool dropped = dec_neg_inf_bits(score);
             bool seen = dec_live(l_g[g]);
