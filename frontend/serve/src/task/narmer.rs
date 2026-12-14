@@ -250,7 +250,10 @@ fn find_tail_start(tokens: &[u32], tok: &Hf, anchor_len: usize, tail_cap: usize)
         }
     }
     if !sot_ids.is_empty() {
-        // Walk backwards from the end; skip the final assistant opener and pick the last user opener.
+        // Walk backwards from the end; only use a turn opener when there are at least 2 openers
+        // inside the tail (meaning we found both the assistant opener AND the preceding user opener).
+        // If only the trailing assistant opener is in the tail (e.g. a single giant user prompt),
+        // fall back to `min_start` so the user's question at the end of the prompt is preserved!
         let mut hits = Vec::new();
         for i in (min_start..n).rev() {
             if sot_ids.contains(&tokens[i]) {
@@ -258,11 +261,6 @@ fn find_tail_start(tokens: &[u32], tok: &Hf, anchor_len: usize, tail_cap: usize)
                 if hits.len() == 2 {
                     return hits[1];
                 }
-            }
-        }
-        if let Some(&first_hit) = hits.first() {
-            if first_hit > anchor_len {
-                return first_hit;
             }
         }
     }
