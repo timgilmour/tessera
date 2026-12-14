@@ -36,6 +36,7 @@ struct Args {
     bench: String,
     capture_surprisals: bool,
     thinking: bool,
+    fast_mxfp8: bool,
     out_json: Option<PathBuf>,
 }
 
@@ -59,6 +60,7 @@ impl Args {
             bench: "all".into(),
             capture_surprisals: true,
             thinking: false,
+            fast_mxfp8: false,
             out_json: None,
         };
         let raw: Vec<String> = env::args().skip(1).collect();
@@ -133,6 +135,10 @@ impl Args {
                 }
                 "--thinking" => {
                     a.thinking = true;
+                    i += 1;
+                }
+                "--fast-mxfp8" => {
+                    a.fast_mxfp8 = true;
                     i += 1;
                 }
                 "--out-json" if i + 1 < raw.len() => {
@@ -742,7 +748,7 @@ fn main() -> Result<(), String> {
     let t_load = Instant::now();
     let settings = tessera_frontend_settings::read();
     let tok = Hf::open_dir(&args.model).map_err(|e| format!("tokenizer: {e}"))?;
-    let loaded = tessera_bundle::load_named(
+    let mut loaded = tessera_bundle::load_named(
         &args.model,
         [n_slots, args.frame_ctx as u64],
         &[],
@@ -752,12 +758,33 @@ fn main() -> Result<(), String> {
     )
     .map_err(|e| format!("bundle load: {e}"))?;
 
+    if args.fast_mxfp8 {
+        loaded = tessera_bundle::prepare_bundle(
+            loaded,
+            Vec::new(),
+            Some("mxfp8"),
+            Some("mxfp8"),
+            &tessera_engine::Parts::even(1),
+            tessera_engine::MoeShard::default(),
+        )
+        .map_err(|e| format!("prepare mxfp8: {e}"))?;
+    }
+
     let mut recipe = Recipe::default();
     recipe.pins = loaded
         .pins
         .unwrap_or_else(|| Pins::all(BF16_FORM))
         .default_native()
         .kept(BF16_FORM);
+    if args.fast_mxfp8 {
+        if let Ok(d) = tessera_engine::Dtype::parse(":operand=bf16") {
+            recipe.dtype.push(d);
+        }
+        if let Ok(d) = tessera_engine::Dtype::parse("@activation=bf16") {
+            recipe.dtype.push(d);
+        }
+        recipe.settle();
+    }
     recipe.config = loaded.config.clone();
 
     let count = loaded.graph.weights.len() as u32;
@@ -851,8 +878,25 @@ fn main() -> Result<(), String> {
     let q1 = filler_turns.len() / 3;
     let mid = filler_turns.len() / 2;
     let q3 = (filler_turns.len() * 2) / 3;
+    let mut next_log_tok = 250_000u64;
     for (idx, turn) in filler_turns.iter().enumerate() {
         driver.run_turn(turn, 20 + idx as i32, 0, false, false, false)?;
+        if driver.total_fed >= next_log_tok {
+            let elapsed = t_eval.elapsed().as_secs_f64();
+            let rate = driver.total_fed as f64 / elapsed.max(1e-6);
+            let s = driver.gf.session().stats();
+            eprintln!(
+                "[progress] fed={} / ~{} ({:.1} tok/s, elapsed={:.0}s, compactions={}, field={:.2} MB, orbital={})",
+                driver.total_fed,
+                args.filler_tokens,
+                rate,
+                elapsed,
+                driver.compactions,
+                s.field_resident_bytes_fp16 as f64 / (1024.0 * 1024.0),
+                s.orbital_records
+            );
+            next_log_tok += 250_000;
+        }
         if idx == q1 {
             driver.run_turn(
                 "Facility memo: the north dock gate code is COBALT-3928.",
