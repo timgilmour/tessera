@@ -17,7 +17,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tessera_engine::progress::Progress;
 use tessera_engine::turns::{Seated, Turn};
 use tessera_engine::{
-    Engine, Event, Reason, Request, Row, Sampler, Sink, SlotRecurrentSnapshot, note,
+    Engine, Event, NarmerIoScratch, Reason, Request, Row, Sampler, Sink, SlotRecurrentSnapshot,
+    note,
 };
 use tessera_narmer::narmer_core::{NarmerConfig, OperatingMode, RehydratedToken, RopeLayout};
 use tessera_narmer::{GlobalLayerBinding, GraphTopology, RehydratePrompt, TesseraNarmer};
@@ -315,6 +316,7 @@ struct NarmerServer<'a> {
     last_prompt_tokens: Vec<u32>,
     anchor_tokens: Vec<u32>,
     slot1_prefix_snap: Option<SlotRecurrentSnapshot>,
+    io_scratch: NarmerIoScratch,
     progress: &'a Progress,
 }
 
@@ -351,6 +353,7 @@ impl<'a> NarmerServer<'a> {
             })
             .collect::<Result<Vec<_>, String>>()?;
         let sliding_kept = gf.topology().sliding_kept.clone();
+        let n_layers = kv_pairs.len();
         Ok(Self {
             engine,
             tok,
@@ -370,6 +373,7 @@ impl<'a> NarmerServer<'a> {
             last_prompt_tokens: Vec::new(),
             anchor_tokens: Vec::new(),
             slot1_prefix_snap: None,
+            io_scratch: NarmerIoScratch::new(n_layers),
             progress,
         })
     }
@@ -437,8 +441,16 @@ impl<'a> NarmerServer<'a> {
         let (new_len, layer_k, layer_v) = self.gf.session().materialize_layers_dense_interleaved();
         let anchor_len = self.gf.session().field().head(0, 0).anchor_len();
         self.engine
-            .write_kept_layers_from_f32(&self.kv_pairs, 0, anchor_len, new_len, &layer_k, &layer_v)
-            .map_err(|e| format!("write_kept_layers_from_f32: {e}"))?;
+            .write_kept_layers_from_f32_scratch(
+                &self.kv_pairs,
+                0,
+                anchor_len,
+                new_len,
+                &layer_k,
+                &layer_v,
+                &mut self.io_scratch,
+            )
+            .map_err(|e| format!("write_kept_layers_from_f32_scratch: {e}"))?;
 
         if !self.sliding_kept.is_empty() {
             self.engine
@@ -555,12 +567,24 @@ impl<'a> NarmerServer<'a> {
                 None
             };
 
-            let (layer_k, layer_v) = self
-                .engine
-                .read_kept_layers_planar_f32(&self.kv_pairs, 0, start_pos, take)
-                .map_err(|e| format!("read_kept_layers_planar_f32: {e}"))?;
-            let k_refs: Vec<&[f32]> = layer_k.iter().map(Vec::as_slice).collect();
-            let v_refs: Vec<&[f32]> = layer_v.iter().map(Vec::as_slice).collect();
+            self.engine
+                .read_kept_layers_planar_f32_into(
+                    &self.kv_pairs,
+                    0,
+                    start_pos,
+                    take,
+                    &mut self.io_scratch,
+                )
+                .map_err(|e| format!("read_kept_layers_planar_f32_into: {e}"))?;
+            let n_layers = self.kv_pairs.len();
+            let k_refs: Vec<&[f32]> = self.io_scratch.layer_k[..n_layers]
+                .iter()
+                .map(Vec::as_slice)
+                .collect();
+            let v_refs: Vec<&[f32]> = self.io_scratch.layer_v[..n_layers]
+                .iter()
+                .map(Vec::as_slice)
+                .collect();
             let pos_vec: Vec<f32> = (0..take).map(|i| (start_pos + i) as f32).collect();
             self.gf
                 .session_mut()
@@ -658,9 +682,14 @@ impl<'a> NarmerServer<'a> {
                 .map_err(|e| format!("slot 1 rehydrate prefill: {e}"))?;
         }
 
-        let (layer_k, layer_v) = self
-            .engine
-            .read_kept_layers_planar_f32(&self.kv_pairs, 1, stmt_start, take_stmt)
+        self.engine
+            .read_kept_layers_planar_f32_into(
+                &self.kv_pairs,
+                1,
+                stmt_start,
+                take_stmt,
+                &mut self.io_scratch,
+            )
             .map_err(|e| format!("read slot 1 planar: {e}"))?;
         let row_w = self.cfg.num_kv_heads * self.cfg.head_dim;
         let full_w = self.kv_pairs.len() * row_w;
@@ -671,9 +700,9 @@ impl<'a> NarmerServer<'a> {
             for l in 0..self.kv_pairs.len() {
                 let l_off = l * row_w;
                 k_tok[l_off..l_off + row_w]
-                    .copy_from_slice(&layer_k[l][i * row_w..(i + 1) * row_w]);
+                    .copy_from_slice(&self.io_scratch.layer_k[l][i * row_w..(i + 1) * row_w]);
                 v_tok[l_off..l_off + row_w]
-                    .copy_from_slice(&layer_v[l][i * row_w..(i + 1) * row_w]);
+                    .copy_from_slice(&self.io_scratch.layer_v[l][i * row_w..(i + 1) * row_w]);
             }
             self.gf.session_mut().field_mut().push_recalled_token(
                 &k_tok,
@@ -691,12 +720,24 @@ impl<'a> NarmerServer<'a> {
         if tokens.is_empty() {
             return Ok(());
         }
-        let (layer_k, layer_v) = self
-            .engine
-            .read_kept_layers_planar_f32(&self.kv_pairs, 0, batch_start, tokens.len())
+        self.engine
+            .read_kept_layers_planar_f32_into(
+                &self.kv_pairs,
+                0,
+                batch_start,
+                tokens.len(),
+                &mut self.io_scratch,
+            )
             .map_err(|e| format!("read decoded planar: {e}"))?;
-        let k_refs: Vec<&[f32]> = layer_k.iter().map(Vec::as_slice).collect();
-        let v_refs: Vec<&[f32]> = layer_v.iter().map(Vec::as_slice).collect();
+        let n_layers = self.kv_pairs.len();
+        let k_refs: Vec<&[f32]> = self.io_scratch.layer_k[..n_layers]
+            .iter()
+            .map(Vec::as_slice)
+            .collect();
+        let v_refs: Vec<&[f32]> = self.io_scratch.layer_v[..n_layers]
+            .iter()
+            .map(Vec::as_slice)
+            .collect();
         let pos_vec: Vec<f32> = (0..tokens.len())
             .map(|i| (batch_start + i) as f32)
             .collect();
