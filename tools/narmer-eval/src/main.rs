@@ -220,6 +220,10 @@ struct LiveDriver<'a> {
     slot1_prefix_snap: Option<SlotRecurrentSnapshot>,
     /// Reusable host staging buffers for zero-mmap planar KV I/O.
     io_scratch: NarmerIoScratch,
+    /// True whenever gist wells may have changed since the last Slot-0 GPU upload.
+    gist_dirty: bool,
+    /// Cached Slot-1 rehydrated KV rows for consecutive turns recalling identical statements.
+    last_recalled: Option<(Vec<u32>, Vec<Vec<f32>>, Vec<Vec<f32>>)>,
 }
 
 impl<'a> LiveDriver<'a> {
@@ -279,6 +283,8 @@ impl<'a> LiveDriver<'a> {
             pending_tokens: Vec::with_capacity(frame_ctx),
             slot1_prefix_snap: None,
             io_scratch: NarmerIoScratch::new(n_layers),
+            gist_dirty: true,
+            last_recalled: None,
         })
     }
 
@@ -402,31 +408,42 @@ impl<'a> LiveDriver<'a> {
         self.gf
             .session_mut()
             .push_token_batch_planar(&k_refs, &v_refs, &pos_vec, &self.pending_tokens);
+        self.gist_dirty = true;
         self.pending_tokens.clear();
         self.pending_start_pos = self.slot0_pos;
         Ok(())
     }
 
     /// Flushes bridges, materializes the dense fixed frame across all global layers in parallel,
-    /// and uploads `[anchor_len .. frame_len)` back into Slot 0 on GPU.
-    fn compact_slot0(&mut self) -> Result<(), String> {
+    /// and uploads modified rows back into Slot 0 on GPU.
+    fn compact_slot0_with(&mut self, flush_bridges: bool) -> Result<(), String> {
         let t0 = Instant::now();
         self.flush_pending_to_narmer()?;
-        self.gf.session_mut().flush_bridges();
+        if flush_bridges {
+            self.gf.session_mut().flush_bridges();
+            self.gist_dirty = true;
+        }
 
         let (new_len, layer_k, layer_v) = self.gf.session().materialize_layers_dense_interleaved();
-        let anchor_len = self.gf.session().field().head(0, 0).anchor_len();
+        let head0 = self.gf.session().field().head(0, 0);
+        let anchor_len = head0.anchor_len();
+        let start_upload = if !self.gist_dirty {
+            anchor_len + head0.gist_len()
+        } else {
+            anchor_len
+        };
         self.engine
             .write_kept_layers_from_f32_scratch(
                 &self.kv_pairs,
                 0,
-                anchor_len,
+                start_upload,
                 new_len,
                 &layer_k,
                 &layer_v,
                 &mut self.io_scratch,
             )
             .map_err(|e| format!("write_kept_layers_from_f32_scratch: {e}"))?;
+        self.gist_dirty = false;
 
         let old_pos = self.slot0_pos;
         let sliding = self.gf.topology().sliding_kept.clone();
@@ -440,6 +457,10 @@ impl<'a> LiveDriver<'a> {
         self.compactions += 1;
         self.compact_secs += t0.elapsed().as_secs_f64();
         Ok(())
+    }
+
+    fn compact_slot0(&mut self) -> Result<(), String> {
+        self.compact_slot0_with(true)
     }
 
     /// Feeds `tokens` into Slot 0 in chunks, deferring KV pull until compaction/recall.
@@ -537,76 +558,115 @@ impl<'a> LiveDriver<'a> {
         full_ids.extend_from_slice(&rec_ids);
 
         let mut injected = 0usize;
+        let mut cache_hit = false;
         if full_ids.len() < self.frame_ctx && prefix_ids.len() < full_ids.len() {
             let stmt_start = prefix_ids.len();
             let stmt_len = (full_ids.len() - stmt_start).min(self.gf.session().config().recalled_cap);
-            if let Some(ref snap) = self.slot1_prefix_snap {
-                self.engine
-                    .restore_slot_recurrent(snap)
-                    .map_err(|e| format!("restore slot 1 prefix: {e}"))?;
-                let rows: Vec<Row> = rec_ids
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &token)| Row {
-                        slot: 1,
-                        token,
-                        position: (stmt_start + i) as u32,
-                    })
-                    .collect();
-                self.engine
-                    .prefill_rows_only(&rows)
-                    .map_err(|e| format!("slot 1 rehydrate suffix prefill: {e}"))?;
-            } else {
-                self.engine
-                    .reset_slot_recurrent(1)
-                    .map_err(|e| format!("reset slot 1: {e}"))?;
-                let rows: Vec<Row> = full_ids
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &token)| Row {
-                        slot: 1,
-                        token,
-                        position: i as u32,
-                    })
-                    .collect();
-                self.engine
-                    .prefill_rows_only(&rows)
-                    .map_err(|e| format!("slot 1 rehydrate prefill: {e}"))?;
-            }
-
-            let (layer_k, layer_v) = self
-                .engine
-                .read_kept_layers_planar_f32(&self.kv_pairs, 1, stmt_start, stmt_len)
-                .map_err(|e| format!("read slot 1 planar: {e}"))?;
+            let n_layers = self.kv_pairs.len();
             let row_w = self.kv_heads * self.head_dim;
-            let full_w = self.kv_pairs.len() * row_w;
-            let mut k_tok = vec![0.0_f32; full_w];
-            let mut v_tok = vec![0.0_f32; full_w];
-            let last_true_pos = prep
-                .recalled_jobs
-                .last()
-                .map_or(0, |j| j.true_pos);
-            for i in 0..stmt_len {
-                for l in 0..self.kv_pairs.len() {
-                    let l_off = l * row_w;
-                    k_tok[l_off..l_off + row_w]
-                        .copy_from_slice(&layer_k[l][i * row_w..(i + 1) * row_w]);
-                    v_tok[l_off..l_off + row_w]
-                        .copy_from_slice(&layer_v[l][i * row_w..(i + 1) * row_w]);
+            let full_w = n_layers * row_w;
+            let last_true_pos = prep.recalled_jobs.last().map_or(0, |j| j.true_pos);
+
+            if let Some((ref cached_ids, ref ck, ref cv)) = self.last_recalled
+                && *cached_ids == rec_ids
+            {
+                cache_hit = true;
+                let mut k_tok = vec![0.0_f32; full_w];
+                let mut v_tok = vec![0.0_f32; full_w];
+                for i in 0..stmt_len {
+                    for l in 0..n_layers {
+                        let l_off = l * row_w;
+                        k_tok[l_off..l_off + row_w]
+                            .copy_from_slice(&ck[l][i * row_w..(i + 1) * row_w]);
+                        v_tok[l_off..l_off + row_w]
+                            .copy_from_slice(&cv[l][i * row_w..(i + 1) * row_w]);
+                    }
+                    self.gf.session_mut().field_mut().push_recalled_token(
+                        &k_tok,
+                        &v_tok,
+                        (stmt_start + i) as f32,
+                        last_true_pos,
+                    );
+                    injected += 1;
                 }
-                self.gf.session_mut().field_mut().push_recalled_token(
-                    &k_tok,
-                    &v_tok,
-                    (stmt_start + i) as f32,
-                    last_true_pos,
-                );
-                injected += 1;
+            } else {
+                if let Some(ref snap) = self.slot1_prefix_snap {
+                    self.engine
+                        .restore_slot_recurrent(snap)
+                        .map_err(|e| format!("restore slot 1 prefix: {e}"))?;
+                    let rows: Vec<Row> = rec_ids
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &token)| Row {
+                            slot: 1,
+                            token,
+                            position: (stmt_start + i) as u32,
+                        })
+                        .collect();
+                    self.engine
+                        .prefill_rows_only(&rows)
+                        .map_err(|e| format!("slot 1 rehydrate suffix prefill: {e}"))?;
+                } else {
+                    self.engine
+                        .reset_slot_recurrent(1)
+                        .map_err(|e| format!("reset slot 1: {e}"))?;
+                    let rows: Vec<Row> = full_ids
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &token)| Row {
+                            slot: 1,
+                            token,
+                            position: i as u32,
+                        })
+                        .collect();
+                    self.engine
+                        .prefill_rows_only(&rows)
+                        .map_err(|e| format!("slot 1 rehydrate prefill: {e}"))?;
+                }
+
+                self.engine
+                    .read_kept_layers_planar_f32_into(
+                        &self.kv_pairs,
+                        1,
+                        stmt_start,
+                        stmt_len,
+                        &mut self.io_scratch,
+                    )
+                    .map_err(|e| format!("read slot 1 planar: {e}"))?;
+                let mut k_tok = vec![0.0_f32; full_w];
+                let mut v_tok = vec![0.0_f32; full_w];
+                for i in 0..stmt_len {
+                    for l in 0..n_layers {
+                        let l_off = l * row_w;
+                        k_tok[l_off..l_off + row_w].copy_from_slice(
+                            &self.io_scratch.layer_k[l][i * row_w..(i + 1) * row_w],
+                        );
+                        v_tok[l_off..l_off + row_w].copy_from_slice(
+                            &self.io_scratch.layer_v[l][i * row_w..(i + 1) * row_w],
+                        );
+                    }
+                    self.gf.session_mut().field_mut().push_recalled_token(
+                        &k_tok,
+                        &v_tok,
+                        (stmt_start + i) as f32,
+                        last_true_pos,
+                    );
+                    injected += 1;
+                }
+                self.last_recalled = Some((
+                    rec_ids,
+                    self.io_scratch.layer_k[..n_layers].to_vec(),
+                    self.io_scratch.layer_v[..n_layers].to_vec(),
+                ));
             }
         }
 
         // Materialize the new `[recalled pool]` into Slot 0 before feeding the user question!
         if injected > 0 {
-            self.compact_slot0()?;
+            let need_flush = self.gist_dirty || self.slot0_pos + injected + 64 >= self.frame_ctx;
+            if !(cache_hit && !need_flush) {
+                self.compact_slot0_with(need_flush)?;
+            }
         }
         Ok((prep.recalled_jobs.len(), injected, recalled_stmts))
     }
