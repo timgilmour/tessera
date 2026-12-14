@@ -237,10 +237,11 @@ fn find_anchor_len(tokens: &[u32], tok: &Hf, anchor_cap: usize) -> usize {
 }
 
 /// Finds where the final user query begins near the tail of a long prompt.
-fn find_tail_start(tokens: &[u32], tok: &Hf, anchor_len: usize, tail_cap: usize) -> usize {
+/// Returns `(tail_start, found_turn_marker)`.
+fn find_tail_start(tokens: &[u32], tok: &Hf, anchor_len: usize, tail_cap: usize) -> (usize, bool) {
     let n = tokens.len();
     if n <= anchor_len + 16 {
-        return anchor_len;
+        return (anchor_len, false);
     }
     let min_start = anchor_len.max(n.saturating_sub(tail_cap));
     let mut sot_ids = Vec::new();
@@ -250,21 +251,49 @@ fn find_tail_start(tokens: &[u32], tok: &Hf, anchor_len: usize, tail_cap: usize)
         }
     }
     if !sot_ids.is_empty() {
-        // Walk backwards from the end; only use a turn opener when there are at least 2 openers
-        // inside the tail (meaning we found both the assistant opener AND the preceding user opener).
-        // If only the trailing assistant opener is in the tail (e.g. a single giant user prompt),
-        // fall back to `min_start` so the user's question at the end of the prompt is preserved!
+        // Only treat as a distinct user turn when both the trailing assistant opener AND
+        // the preceding user opener fall inside the tail window.
         let mut hits = Vec::new();
         for i in (min_start..n).rev() {
             if sot_ids.contains(&tokens[i]) {
                 hits.push(i);
                 if hits.len() == 2 {
-                    return hits[1];
+                    return (hits[1], true);
                 }
             }
         }
     }
-    min_start
+    (min_start, false)
+}
+
+/// Extracts a focused recall query from a decoded tail snippet.
+/// For single giant user prompts (no turn boundary in the tail), uses the trailing paragraph(s)
+/// so preceding document filler does not drown out BM25/entity recall.
+fn focused_recall_query(cleaned_tail: &str, had_turn_boundary: bool) -> String {
+    if had_turn_boundary || cleaned_tail.len() <= 320 {
+        return cleaned_tail.to_string();
+    }
+    let paras: Vec<&str> = cleaned_tail
+        .split("\n\n")
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    if let Some(&last) = paras.last() {
+        if last.len() >= 24 {
+            return last.to_string();
+        }
+        if paras.len() >= 2 {
+            return format!("{}\n{}", paras[paras.len() - 2], last);
+        }
+    }
+    cleaned_tail
+        .chars()
+        .rev()
+        .take(320)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect()
 }
 
 struct NarmerServer<'a> {
@@ -748,20 +777,22 @@ impl<'a> NarmerServer<'a> {
             let pre_last = prompt_len - 1;
             let is_long_prompt = prompt_len > (self.frame_ctx / 2);
             if is_long_prompt {
-                let tail_start = find_tail_start(&request.tokens, self.tok, anchor_len, 256)
-                    .min(pre_last);
+                let (raw_tail_start, had_turn_boundary) =
+                    find_tail_start(&request.tokens, self.tok, anchor_len, 256);
+                let tail_start = raw_tail_start.min(pre_last);
                 if tail_start > anchor_len {
                     self.feed_tokens(&request.tokens[anchor_len..tail_start], false, true)?;
                 }
-                let query_text = clean_turn_text(&self.tok.decode(&request.tokens[tail_start..]));
+                let tail_text = clean_turn_text(&self.tok.decode(&request.tokens[tail_start..]));
+                let query_text = focused_recall_query(&tail_text, had_turn_boundary);
                 let rec = self.rehydrate_slot1(&query_text)?;
                 let turn_start_true = self.total_fed;
                 if pre_last > tail_start {
                     let nlls = self.feed_tokens(&request.tokens[tail_start..pre_last], true, false)?;
-                    if !query_text.is_empty() {
+                    if !tail_text.is_empty() {
                         self.turn_idx += 1;
                         let _ = self.gf.commit_user_turn_memory(
-                            &query_text,
+                            &tail_text,
                             turn_start_true,
                             self.turn_idx,
                             Some(&nlls),
