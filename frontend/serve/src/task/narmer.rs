@@ -282,6 +282,7 @@ struct NarmerServer<'a> {
     turn_idx: i32,
     compactions: u64,
     cached_tokens: Vec<u32>,
+    last_prompt_tokens: Vec<u32>,
     anchor_tokens: Vec<u32>,
     progress: &'a Progress,
 }
@@ -319,12 +320,13 @@ impl<'a> NarmerServer<'a> {
             gf,
             spill_path,
             frame_ctx,
-            chunk_size: chunk_size.clamp(64, 512),
+            chunk_size: chunk_size.clamp(64, 1024),
             slot0_pos: 0,
             total_fed: 0,
             turn_idx: 0,
             compactions: 0,
             cached_tokens: Vec::new(),
+            last_prompt_tokens: Vec::new(),
             anchor_tokens: Vec::new(),
             progress,
         })
@@ -346,6 +348,7 @@ impl<'a> NarmerServer<'a> {
         self.total_fed = 0;
         self.turn_idx = 0;
         self.cached_tokens.clear();
+        self.last_prompt_tokens.clear();
         self.anchor_tokens.clear();
         Ok(())
     }
@@ -669,10 +672,44 @@ impl<'a> NarmerServer<'a> {
         request.sampling = request.sampling.seeded();
         let mut sampler = Sampler::of(&request);
 
-        let is_continuation = !self.cached_tokens.is_empty()
-            && prompt_len > self.cached_tokens.len()
-            && request.tokens.starts_with(&self.cached_tokens)
-            && request.visual.is_none();
+        // Detect incremental multi-turn continuation:
+        // (1) Exact match against `cached_tokens` (prompt + full generated output), OR
+        // (2) Real-world OpenAI chat continuation where the client stripped `<think>...</think>`
+        //     from the previous assistant message: match `last_prompt_tokens` prefix and resume
+        //     right after the previous assistant turn's end-of-turn marker.
+        let cont_start: Option<usize> = if request.visual.is_none() {
+            if !self.cached_tokens.is_empty()
+                && prompt_len > self.cached_tokens.len()
+                && request.tokens.starts_with(&self.cached_tokens)
+            {
+                Some(self.cached_tokens.len())
+            } else if self.last_prompt_tokens.len() >= 16 {
+                let prefix_check = self.last_prompt_tokens.len().saturating_sub(4);
+                if prompt_len > prefix_check
+                    && request.tokens[..prefix_check] == self.last_prompt_tokens[..prefix_check]
+                {
+                    let mut eot_ids = Vec::new();
+                    for m in ["<|im_end|>", "<end_of_turn>", "<|eot_id|>", "<|end|>"] {
+                        if let Some(id) = self.tok.id(m) {
+                            eot_ids.push(id);
+                        }
+                    }
+                    let search_from = prefix_check;
+                    request.tokens[search_from..]
+                        .iter()
+                        .position(|id| eot_ids.contains(id))
+                        .map(|rel| (search_from + rel + 1).min(prompt_len))
+                        .filter(|&pos| pos < prompt_len)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let is_continuation = cont_start.is_some();
 
         if request.visual.is_some() {
             self.engine
@@ -681,8 +718,7 @@ impl<'a> NarmerServer<'a> {
             self.engine.set_slot_visual_narmer(0, None);
         }
 
-        let (recalled_recs, rehydrated_toks) = if is_continuation {
-            let kept = self.cached_tokens.len();
+        let (recalled_recs, rehydrated_toks) = if let Some(kept) = cont_start {
             let _ = sink(Event::Kept(kept));
             let delta = &request.tokens[kept..];
             let query_text = clean_turn_text(&self.tok.decode(delta));
@@ -691,7 +727,7 @@ impl<'a> NarmerServer<'a> {
             let split = delta.len().saturating_sub(1);
             if split > 0 {
                 let long_delta = split > self.chunk_size * 2;
-                let nlls = self.feed_tokens(&delta[..split], true, long_delta)?;
+                let nlls = self.feed_tokens(&delta[..split], !long_delta, long_delta)?;
                 if !long_delta && !query_text.is_empty() {
                     self.turn_idx += 1;
                     let _ = self.gf.commit_user_turn_memory(
@@ -715,7 +751,7 @@ impl<'a> NarmerServer<'a> {
                 let tail_start = find_tail_start(&request.tokens, self.tok, anchor_len, 256)
                     .min(pre_last);
                 if tail_start > anchor_len {
-                    self.feed_tokens(&request.tokens[anchor_len..tail_start], true, true)?;
+                    self.feed_tokens(&request.tokens[anchor_len..tail_start], false, true)?;
                 }
                 let query_text = clean_turn_text(&self.tok.decode(&request.tokens[tail_start..]));
                 let rec = self.rehydrate_slot1(&query_text)?;
@@ -831,6 +867,7 @@ impl<'a> NarmerServer<'a> {
             next_cached.extend_from_slice(&generated[..generated.len() - 1]);
         }
         self.cached_tokens = next_cached;
+        self.last_prompt_tokens = request.tokens;
 
         let stats = self.gf.session().stats();
         if prompt_len >= 2048 || recalled_recs > 0 {
@@ -881,7 +918,7 @@ pub(super) fn serve(
         o.max_model_len
     );
 
-    let chunk = o.max_batch_rows.unwrap_or(512).min(512);
+    let chunk = o.max_batch_rows.unwrap_or(1024).min(1024);
     let mut server = NarmerServer::new(engine, tok, cfg, frame_ctx, chunk, &o.progress)?;
 
     loop {
