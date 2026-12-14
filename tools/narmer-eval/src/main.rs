@@ -195,7 +195,10 @@ fn read_rope_from_config(model_dir: &Path, default_rotary: usize, default_theta:
 struct LiveDriver<'a> {
     engine: &'a mut Engine,
     tok: &'a Hf,
-    gf: TesseraNarmer,
+    gf: Option<TesseraNarmer>,
+    bg_absorb: Option<std::thread::JoinHandle<(TesseraNarmer, NarmerIoScratch)>>,
+    bg_scratch: Option<NarmerIoScratch>,
+    pending_commits: Vec<(String, u64, i32, Option<Vec<f32>>)>,
     full_kv: bool,
     bindings: Vec<GlobalLayerBinding>,
     kv_pairs: Vec<(u32, u32)>,
@@ -265,7 +268,10 @@ impl<'a> LiveDriver<'a> {
         Ok(Self {
             engine,
             tok,
-            gf,
+            gf: Some(gf),
+            bg_absorb: None,
+            bg_scratch: Some(NarmerIoScratch::new(n_layers)),
+            pending_commits: Vec::new(),
             full_kv,
             bindings,
             kv_pairs,
@@ -290,6 +296,74 @@ impl<'a> LiveDriver<'a> {
 
     fn kv_len(&self) -> usize {
         self.bindings.len() * self.kv_heads * self.head_dim
+    }
+
+    /// Joins any in-flight background `narmer-core` absorption and replays deferred orbital commits.
+    fn join_bg_absorb(&mut self) -> Result<(), String> {
+        if let Some(handle) = self.bg_absorb.take() {
+            let (gf, scratch) = handle
+                .join()
+                .map_err(|_| "background narmer absorption thread panicked".to_string())?;
+            self.gf = Some(gf);
+            self.bg_scratch = Some(scratch);
+            self.gist_dirty = true;
+        }
+        if !self.pending_commits.is_empty() {
+            let commits = std::mem::take(&mut self.pending_commits);
+            let gf = self.gf.as_mut().expect("gf present after join");
+            for (text, start_true, day, nlls) in commits {
+                gf.commit_user_turn_memory(&text, start_true, day, nlls.as_deref(), false)
+                    .map_err(|e| format!("deferred commit_turn_memory: {e}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn gf_ref(&mut self) -> Result<&TesseraNarmer, String> {
+        self.join_bg_absorb()?;
+        Ok(self.gf.as_ref().expect("gf present"))
+    }
+
+    fn gf_mut(&mut self) -> Result<&mut TesseraNarmer, String> {
+        self.join_bg_absorb()?;
+        Ok(self.gf.as_mut().expect("gf present"))
+    }
+
+    /// Offloads the accumulated pending KV rows into `narmer-core` on a background thread
+    /// so the GPU can continue prefilling the next turns in Slot 0 headroom concurrently.
+    fn maybe_kick_bg_absorb(&mut self) -> Result<(), String> {
+        if self.full_kv
+            || self.bg_absorb.is_some()
+            || self.pending_tokens.len() < 1024
+            || self.frame_ctx.saturating_sub(self.slot0_pos) < 1024
+        {
+            return Ok(());
+        }
+        let count = self.pending_tokens.len();
+        let start_pos = self.pending_start_pos;
+        let mut scratch = self.bg_scratch.take().expect("bg_scratch present");
+        self.engine
+            .read_kept_layers_planar_f32_into(&self.kv_pairs, 0, start_pos, count, &mut scratch)
+            .map_err(|e| format!("bg read_kept_layers_planar_f32_into: {e}"))?;
+        let tokens = std::mem::take(&mut self.pending_tokens);
+        self.pending_start_pos = self.slot0_pos;
+        let pos_vec: Vec<f32> = (0..count).map(|i| (start_pos + i) as f32).collect();
+        let n_layers = self.kv_pairs.len();
+        let mut gf = self.gf.take().expect("gf present");
+        self.bg_absorb = Some(std::thread::spawn(move || {
+            let k_refs: Vec<&[f32]> = scratch.layer_k[..n_layers]
+                .iter()
+                .map(Vec::as_slice)
+                .collect();
+            let v_refs: Vec<&[f32]> = scratch.layer_v[..n_layers]
+                .iter()
+                .map(Vec::as_slice)
+                .collect();
+            gf.session_mut()
+                .push_token_batch_planar(&k_refs, &v_refs, &pos_vec, &tokens);
+            (gf, scratch)
+        }));
+        Ok(())
     }
 
     /// Downloads `count` rows `[start_pos .. start_pos + count)` across all global layers on `slot_id`.
@@ -355,7 +429,7 @@ impl<'a> LiveDriver<'a> {
                 anchor_ids.len(),
             )?;
             for (i, (k, v)) in ks.iter().zip(vs.iter()).enumerate() {
-                self.gf.session_mut().push_anchor_token(k, v, i as f32);
+                self.gf_mut()?.session_mut().push_anchor_token(k, v, i as f32);
             }
             // Pre-populate Slot 1 with the immutable system prompt once and capture its recurrent snapshot.
             self.engine
@@ -388,6 +462,7 @@ impl<'a> LiveDriver<'a> {
 
     /// Absorbs all deferred prefilled tokens sitting in Slot 0 headroom into narmer in one planar batch.
     fn flush_pending_to_narmer(&mut self) -> Result<(), String> {
+        self.join_bg_absorb()?;
         if self.full_kv || self.pending_tokens.is_empty() {
             return Ok(());
         }
@@ -406,6 +481,8 @@ impl<'a> LiveDriver<'a> {
             .collect();
         let pos_vec: Vec<f32> = (0..count).map(|i| (start_pos + i) as f32).collect();
         self.gf
+            .as_mut()
+            .expect("gf present")
             .session_mut()
             .push_token_batch_planar(&k_refs, &v_refs, &pos_vec, &self.pending_tokens);
         self.gist_dirty = true;
@@ -420,15 +497,17 @@ impl<'a> LiveDriver<'a> {
         let t0 = Instant::now();
         self.flush_pending_to_narmer()?;
         if flush_bridges {
-            self.gf.session_mut().flush_bridges();
+            self.gf_mut()?.session_mut().flush_bridges();
             self.gist_dirty = true;
         }
 
-        let (new_len, layer_k, layer_v) = self.gf.session().materialize_layers_dense_interleaved();
-        let head0 = self.gf.session().field().head(0, 0);
-        let anchor_len = head0.anchor_len();
+        let (new_len, layer_k, layer_v) = self.gf_ref()?.session().materialize_layers_dense_interleaved();
+        let (anchor_len, gist_len) = {
+            let head0 = self.gf_ref()?.session().field().head(0, 0);
+            (head0.anchor_len(), head0.gist_len())
+        };
         let start_upload = if !self.gist_dirty {
-            anchor_len + head0.gist_len()
+            anchor_len + gist_len
         } else {
             anchor_len
         };
@@ -446,7 +525,7 @@ impl<'a> LiveDriver<'a> {
         self.gist_dirty = false;
 
         let old_pos = self.slot0_pos;
-        let sliding = self.gf.topology().sliding_kept.clone();
+        let sliding = self.gf_ref()?.topology().sliding_kept.clone();
         if !sliding.is_empty() {
             self.engine
                 .shift_sliding_rings(&sliding, 0, old_pos, new_len)
@@ -514,6 +593,7 @@ impl<'a> LiveDriver<'a> {
             self.slot0_pos += take;
             self.total_fed += take as u64;
             offset += take;
+            self.maybe_kick_bg_absorb()?;
         }
         Ok(all_nlls)
     }
@@ -528,7 +608,7 @@ impl<'a> LiveDriver<'a> {
         query_text: &str,
     ) -> Result<(usize, usize, Vec<String>), String> {
         let prep = self
-            .gf
+            .gf_mut()?
             .begin_user_turn::<fn(&RehydratePrompt) -> io::Result<Vec<RehydratedToken>>>(
                 query_text, None,
             )
@@ -561,7 +641,7 @@ impl<'a> LiveDriver<'a> {
         let mut cache_hit = false;
         if full_ids.len() < self.frame_ctx && prefix_ids.len() < full_ids.len() {
             let stmt_start = prefix_ids.len();
-            let stmt_len = (full_ids.len() - stmt_start).min(self.gf.session().config().recalled_cap);
+            let stmt_len = (full_ids.len() - stmt_start).min(self.gf_ref()?.session().config().recalled_cap);
             let n_layers = self.kv_pairs.len();
             let row_w = self.kv_heads * self.head_dim;
             let full_w = n_layers * row_w;
@@ -581,12 +661,17 @@ impl<'a> LiveDriver<'a> {
                         v_tok[l_off..l_off + row_w]
                             .copy_from_slice(&cv[l][i * row_w..(i + 1) * row_w]);
                     }
-                    self.gf.session_mut().field_mut().push_recalled_token(
-                        &k_tok,
-                        &v_tok,
-                        (stmt_start + i) as f32,
-                        last_true_pos,
-                    );
+                    self.gf
+                        .as_mut()
+                        .expect("gf present")
+                        .session_mut()
+                        .field_mut()
+                        .push_recalled_token(
+                            &k_tok,
+                            &v_tok,
+                            (stmt_start + i) as f32,
+                            last_true_pos,
+                        );
                     injected += 1;
                 }
             } else {
@@ -645,12 +730,17 @@ impl<'a> LiveDriver<'a> {
                             &self.io_scratch.layer_v[l][i * row_w..(i + 1) * row_w],
                         );
                     }
-                    self.gf.session_mut().field_mut().push_recalled_token(
-                        &k_tok,
-                        &v_tok,
-                        (stmt_start + i) as f32,
-                        last_true_pos,
-                    );
+                    self.gf
+                        .as_mut()
+                        .expect("gf present")
+                        .session_mut()
+                        .field_mut()
+                        .push_recalled_token(
+                            &k_tok,
+                            &v_tok,
+                            (stmt_start + i) as f32,
+                            last_true_pos,
+                        );
                     injected += 1;
                 }
                 self.last_recalled = Some((
@@ -714,10 +804,20 @@ impl<'a> LiveDriver<'a> {
         if !generate_answer {
             let nlls = self.feed_tokens(&prompt_ids, capture_surprisals)?;
             if !self.full_kv {
-                let nll_opt = (!nlls.is_empty()).then_some(nlls.as_slice());
-                self.gf
-                    .commit_user_turn_memory(user_text, turn_start_true, timestamp_day, nll_opt, false)
-                    .map_err(|e| format!("commit_turn_memory: {e}"))?;
+                if self.bg_absorb.is_some() {
+                    let nll_opt = (!nlls.is_empty()).then_some(nlls);
+                    self.pending_commits.push((
+                        user_text.to_string(),
+                        turn_start_true,
+                        timestamp_day,
+                        nll_opt,
+                    ));
+                } else {
+                    let nll_opt = (!nlls.is_empty()).then_some(nlls.as_slice());
+                    self.gf_mut()?
+                        .commit_user_turn_memory(user_text, turn_start_true, timestamp_day, nll_opt, false)
+                        .map_err(|e| format!("commit_turn_memory: {e}"))?;
+                }
             }
             return Ok((String::new(), recalled_recs, rehydrated_toks, 0.0, rehydrate_ms, recalled_stmts));
         }
@@ -732,7 +832,7 @@ impl<'a> LiveDriver<'a> {
         };
         if !self.full_kv {
             let nll_opt = (!nlls.is_empty()).then_some(nlls.as_slice());
-            self.gf
+            self.gf_mut()?
                 .commit_user_turn_memory(user_text, turn_start_true, timestamp_day, nll_opt, false)
                 .map_err(|e| format!("commit_turn_memory: {e}"))?;
             // Ensure full headroom for zero-copy GPU decode across the entire answer.
@@ -770,7 +870,7 @@ impl<'a> LiveDriver<'a> {
                     let k_refs: Vec<&[f32]> = ks.iter().map(Vec::as_slice).collect();
                     let v_refs: Vec<&[f32]> = vs.iter().map(Vec::as_slice).collect();
                     let pos_vec: Vec<f32> = (0..count).map(|i| (batch_start + i) as f32).collect();
-                    self.gf.session_mut().push_token_batch(
+                    self.gf_mut()?.session_mut().push_token_batch(
                         &k_refs,
                         &v_refs,
                         &pos_vec,
@@ -822,7 +922,7 @@ impl<'a> LiveDriver<'a> {
             let k_refs: Vec<&[f32]> = ks.iter().map(Vec::as_slice).collect();
             let v_refs: Vec<&[f32]> = vs.iter().map(Vec::as_slice).collect();
             let pos_vec: Vec<f32> = (0..count).map(|i| (batch_start + i) as f32).collect();
-            self.gf.session_mut().push_token_batch(
+            self.gf_mut()?.session_mut().push_token_batch(
                 &k_refs,
                 &v_refs,
                 &pos_vec,
@@ -1018,7 +1118,7 @@ fn main() -> Result<(), String> {
         if driver.total_fed >= next_log_tok {
             let elapsed = t_eval.elapsed().as_secs_f64();
             let rate = driver.total_fed as f64 / elapsed.max(1e-6);
-            let s = driver.gf.session().stats();
+            let s = driver.gf_ref()?.session().stats();
             eprintln!(
                 "[progress] fed={} / ~{} ({:.1} tok/s, elapsed={:.0}s, compactions={}, field={:.2} MB, orbital={})",
                 driver.total_fed,
@@ -1127,7 +1227,7 @@ fn main() -> Result<(), String> {
     }
 
     driver.flush_pending_to_narmer()?;
-    let st = driver.gf.stats();
+    let st = driver.gf_ref()?.stats();
     let true_tokens = if args.full_kv { driver.total_fed } else { st.true_len };
     let total_secs = t_eval.elapsed().as_secs_f64();
     let full_kv_mb = (true_tokens as f64 * driver.kv_len() as f64 * 4.0) / (1024.0 * 1024.0);
