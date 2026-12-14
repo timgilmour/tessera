@@ -44,7 +44,7 @@ mod target_test;
 pub mod testing;
 mod tree;
 
-pub use narmer_io::KeptRowMeta;
+pub use narmer_io::{KeptRowMeta, SlotRecurrentSnapshot};
 pub use guide::{
     Allowed, Edit, FEW, Fault, Guide, Move, Penalties, Prefix, Program, Scoped, Stacked, Term,
 };

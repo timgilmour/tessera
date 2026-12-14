@@ -17,7 +17,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tessera_engine::progress::Progress;
 use tessera_engine::turns::{Seated, Turn};
 use tessera_engine::{
-    Engine, Event, Reason, Request, Row, Sampler, Sink, note,
+    Engine, Event, Reason, Request, Row, Sampler, Sink, SlotRecurrentSnapshot, note,
 };
 use tessera_narmer::narmer_core::{NarmerConfig, OperatingMode, RehydratedToken, RopeLayout};
 use tessera_narmer::{GlobalLayerBinding, GraphTopology, RehydratePrompt, TesseraNarmer};
@@ -301,6 +301,7 @@ struct NarmerServer<'a> {
     tok: &'a Hf,
     cfg: NarmerConfig,
     bindings: Vec<GlobalLayerBinding>,
+    kv_pairs: Vec<(u32, u32)>,
     sliding_kept: Vec<(u32, usize)>,
     gf: TesseraNarmer,
     spill_path: PathBuf,
@@ -313,6 +314,7 @@ struct NarmerServer<'a> {
     cached_tokens: Vec<u32>,
     last_prompt_tokens: Vec<u32>,
     anchor_tokens: Vec<u32>,
+    slot1_prefix_snap: Option<SlotRecurrentSnapshot>,
     progress: &'a Progress,
 }
 
@@ -339,12 +341,22 @@ impl<'a> NarmerServer<'a> {
         )
         .map_err(|e| format!("init TesseraNarmer: {e}"))?;
         let bindings = gf.topology().global_layers.clone();
+        let kv_pairs: Vec<(u32, u32)> = bindings
+            .iter()
+            .map(|b| {
+                Ok((
+                    b.k_kept.ok_or("global layer missing k_kept")?,
+                    b.v_kept.ok_or("global layer missing v_kept")?,
+                ))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
         let sliding_kept = gf.topology().sliding_kept.clone();
         Ok(Self {
             engine,
             tok,
             cfg,
             bindings,
+            kv_pairs,
             sliding_kept,
             gf,
             spill_path,
@@ -357,6 +369,7 @@ impl<'a> NarmerServer<'a> {
             cached_tokens: Vec::new(),
             last_prompt_tokens: Vec::new(),
             anchor_tokens: Vec::new(),
+            slot1_prefix_snap: None,
             progress,
         })
     }
@@ -379,6 +392,7 @@ impl<'a> NarmerServer<'a> {
         self.cached_tokens.clear();
         self.last_prompt_tokens.clear();
         self.anchor_tokens.clear();
+        self.slot1_prefix_snap = None;
         Ok(())
     }
 
@@ -420,39 +434,11 @@ impl<'a> NarmerServer<'a> {
         let old_pos = self.slot0_pos;
         self.gf.session_mut().flush_bridges();
 
-        let kv_heads = self.cfg.num_kv_heads;
-        let head_dim = self.cfg.head_dim;
-        let row_w = kv_heads * head_dim;
-        let mut new_len = 0usize;
-
-        for (l_idx, b) in self.bindings.iter().enumerate() {
-            let kk = b.k_kept.ok_or("global layer missing k_kept")?;
-            let vk = b.v_kept.ok_or("global layer missing v_kept")?;
-            let mut frames = Vec::with_capacity(kv_heads);
-            for h in 0..kv_heads {
-                frames.push(self.gf.materialize_layer_head_dense(l_idx, h));
-            }
-            let n_slots = frames[0].len;
-            new_len = n_slots;
-            let mut k_interleaved = vec![0.0_f32; n_slots * row_w];
-            let mut v_interleaved = vec![0.0_f32; n_slots * row_w];
-            for pos in 0..n_slots {
-                for h in 0..kv_heads {
-                    let src_off = pos * head_dim;
-                    let dst_off = pos * row_w + h * head_dim;
-                    k_interleaved[dst_off..dst_off + head_dim]
-                        .copy_from_slice(&frames[h].k_frame[src_off..src_off + head_dim]);
-                    v_interleaved[dst_off..dst_off + head_dim]
-                        .copy_from_slice(&frames[h].v_frame[src_off..src_off + head_dim]);
-                }
-            }
-            self.engine
-                .write_kept_rows_f32(kk, 0, 0, &k_interleaved)
-                .map_err(|e| format!("write k_kept {kk}: {e}"))?;
-            self.engine
-                .write_kept_rows_f32(vk, 0, 0, &v_interleaved)
-                .map_err(|e| format!("write v_kept {vk}: {e}"))?;
-        }
+        let (new_len, layer_k, layer_v) = self.gf.session().materialize_layers_dense_interleaved();
+        let anchor_len = self.gf.session().field().head(0, 0).anchor_len();
+        self.engine
+            .write_kept_layers_from_f32(&self.kv_pairs, 0, anchor_len, new_len, &layer_k, &layer_v)
+            .map_err(|e| format!("write_kept_layers_from_f32: {e}"))?;
 
         if !self.sliding_kept.is_empty() {
             self.engine
@@ -493,6 +479,27 @@ impl<'a> NarmerServer<'a> {
         for (i, (k, v)) in ks.iter().zip(vs.iter()).enumerate() {
             self.gf.session_mut().push_anchor_token(k, v, i as f32);
         }
+        // Pre-populate Slot 1 with immutable anchor prefix once for fast turn rehydration.
+        self.engine
+            .reset_slot_recurrent(1)
+            .map_err(|e| format!("reset slot 1 anchor: {e}"))?;
+        let slot1_rows: Vec<Row> = anchor
+            .iter()
+            .enumerate()
+            .map(|(i, &token)| Row {
+                slot: 1,
+                token,
+                position: i as u32,
+            })
+            .collect();
+        self.engine
+            .prefill_rows_only(&slot1_rows)
+            .map_err(|e| format!("slot 1 anchor prefill: {e}"))?;
+        self.slot1_prefix_snap = Some(
+            self.engine
+                .capture_slot_recurrent(1)
+                .map_err(|e| format!("capture slot 1 anchor: {e}"))?,
+        );
         self.anchor_tokens = anchor.to_vec();
         self.slot0_pos = anchor.len();
         self.total_fed = anchor.len() as u64;
@@ -548,21 +555,16 @@ impl<'a> NarmerServer<'a> {
                 None
             };
 
-            let (ks, vs) = Self::pull_slot_kv(
-                self.engine,
-                &self.bindings,
-                self.cfg.num_kv_heads,
-                self.cfg.head_dim,
-                0,
-                start_pos,
-                take,
-            )?;
-            let k_refs: Vec<&[f32]> = ks.iter().map(Vec::as_slice).collect();
-            let v_refs: Vec<&[f32]> = vs.iter().map(Vec::as_slice).collect();
+            let (layer_k, layer_v) = self
+                .engine
+                .read_kept_layers_planar_f32(&self.kv_pairs, 0, start_pos, take)
+                .map_err(|e| format!("read_kept_layers_planar_f32: {e}"))?;
+            let k_refs: Vec<&[f32]> = layer_k.iter().map(Vec::as_slice).collect();
+            let v_refs: Vec<&[f32]> = layer_v.iter().map(Vec::as_slice).collect();
             let pos_vec: Vec<f32> = (0..take).map(|i| (start_pos + i) as f32).collect();
             self.gf
                 .session_mut()
-                .push_token_batch(&k_refs, &v_refs, &pos_vec, slice);
+                .push_token_batch_planar(&k_refs, &v_refs, &pos_vec, slice);
 
             if commit_chunks && self.cfg.mode == OperatingMode::FieldAndOrbital {
                 let text = clean_turn_text(&self.tok.decode(slice));
@@ -618,41 +620,64 @@ impl<'a> NarmerServer<'a> {
             return Ok((prep.recalled_jobs.len(), 0));
         }
 
-        let mut full_ids = Vec::with_capacity(self.anchor_tokens.len() + take_stmt);
-        full_ids.extend_from_slice(&self.anchor_tokens);
-        let stmt_start = full_ids.len();
-        full_ids.extend_from_slice(&stmt_ids[..take_stmt]);
+        let stmt_start = self.anchor_tokens.len();
+        if let Some(ref snap) = self.slot1_prefix_snap {
+            self.engine
+                .restore_slot_recurrent(snap)
+                .map_err(|e| format!("restore slot 1 prefix: {e}"))?;
+            let rows: Vec<Row> = stmt_ids[..take_stmt]
+                .iter()
+                .enumerate()
+                .map(|(i, &token)| Row {
+                    slot: 1,
+                    token,
+                    position: (stmt_start + i) as u32,
+                })
+                .collect();
+            self.engine
+                .prefill_rows_only(&rows)
+                .map_err(|e| format!("slot 1 rehydrate suffix prefill: {e}"))?;
+        } else {
+            let mut full_ids = Vec::with_capacity(self.anchor_tokens.len() + take_stmt);
+            full_ids.extend_from_slice(&self.anchor_tokens);
+            full_ids.extend_from_slice(&stmt_ids[..take_stmt]);
+            self.engine
+                .reset_slot_recurrent(1)
+                .map_err(|e| format!("reset slot 1 recurrent: {e}"))?;
+            let rows: Vec<Row> = full_ids
+                .iter()
+                .enumerate()
+                .map(|(i, &token)| Row {
+                    slot: 1,
+                    token,
+                    position: i as u32,
+                })
+                .collect();
+            self.engine
+                .prefill_rows_only(&rows)
+                .map_err(|e| format!("slot 1 rehydrate prefill: {e}"))?;
+        }
 
-        self.engine
-            .reset_slot_recurrent(1)
-            .map_err(|e| format!("reset slot 1 recurrent: {e}"))?;
-        let rows: Vec<Row> = full_ids
-            .iter()
-            .enumerate()
-            .map(|(i, &token)| Row {
-                slot: 1,
-                token,
-                position: i as u32,
-            })
-            .collect();
-        self.engine
-            .prefill_rows_only(&rows)
-            .map_err(|e| format!("slot 1 rehydrate prefill: {e}"))?;
-
-        let (ks, vs) = Self::pull_slot_kv(
-            self.engine,
-            &self.bindings,
-            self.cfg.num_kv_heads,
-            self.cfg.head_dim,
-            1,
-            stmt_start,
-            take_stmt,
-        )?;
+        let (layer_k, layer_v) = self
+            .engine
+            .read_kept_layers_planar_f32(&self.kv_pairs, 1, stmt_start, take_stmt)
+            .map_err(|e| format!("read slot 1 planar: {e}"))?;
+        let row_w = self.cfg.num_kv_heads * self.cfg.head_dim;
+        let full_w = self.kv_pairs.len() * row_w;
+        let mut k_tok = vec![0.0_f32; full_w];
+        let mut v_tok = vec![0.0_f32; full_w];
         let last_true_pos = prep.recalled_jobs.last().map_or(0, |j| j.true_pos);
         for i in 0..take_stmt {
+            for l in 0..self.kv_pairs.len() {
+                let l_off = l * row_w;
+                k_tok[l_off..l_off + row_w]
+                    .copy_from_slice(&layer_k[l][i * row_w..(i + 1) * row_w]);
+                v_tok[l_off..l_off + row_w]
+                    .copy_from_slice(&layer_v[l][i * row_w..(i + 1) * row_w]);
+            }
             self.gf.session_mut().field_mut().push_recalled_token(
-                &ks[i],
-                &vs[i],
+                &k_tok,
+                &v_tok,
                 (stmt_start + i) as f32,
                 last_true_pos,
             );
@@ -666,23 +691,18 @@ impl<'a> NarmerServer<'a> {
         if tokens.is_empty() {
             return Ok(());
         }
-        let (ks, vs) = Self::pull_slot_kv(
-            self.engine,
-            &self.bindings,
-            self.cfg.num_kv_heads,
-            self.cfg.head_dim,
-            0,
-            batch_start,
-            tokens.len(),
-        )?;
-        let k_refs: Vec<&[f32]> = ks.iter().map(Vec::as_slice).collect();
-        let v_refs: Vec<&[f32]> = vs.iter().map(Vec::as_slice).collect();
+        let (layer_k, layer_v) = self
+            .engine
+            .read_kept_layers_planar_f32(&self.kv_pairs, 0, batch_start, tokens.len())
+            .map_err(|e| format!("read decoded planar: {e}"))?;
+        let k_refs: Vec<&[f32]> = layer_k.iter().map(Vec::as_slice).collect();
+        let v_refs: Vec<&[f32]> = layer_v.iter().map(Vec::as_slice).collect();
         let pos_vec: Vec<f32> = (0..tokens.len())
             .map(|i| (batch_start + i) as f32)
             .collect();
         self.gf
             .session_mut()
-            .push_token_batch(&k_refs, &v_refs, &pos_vec, tokens);
+            .push_token_batch_planar(&k_refs, &v_refs, &pos_vec, tokens);
         Ok(())
     }
 

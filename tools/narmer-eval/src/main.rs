@@ -14,8 +14,7 @@ use narmer_core::{NarmerConfig, OperatingMode, RehydratedToken, RopeLayout};
 use tessera_bundle::Overrides;
 use tessera_engine::form::BF16_FORM;
 use tessera_engine::progress::Progress;
-use tessera_engine::{Engine, Pins, PleStore, Recipe, Row, Steps};
-use tessera_lower::Slot;
+use tessera_engine::{Engine, Pins, PleStore, Recipe, Row, SlotRecurrentSnapshot, Steps};
 use tessera_narmer::{GlobalLayerBinding, RehydratePrompt, TesseraNarmer};
 use tessera_tokenize::hf::Hf;
 
@@ -204,7 +203,6 @@ struct LiveDriver<'a> {
     head_dim: usize,
     frame_ctx: usize,
     chunk_size: usize,
-    system_prompt: String,
     system_ids: Vec<u32>,
     stop_ids: Vec<u32>,
     /// Current physical write cursor on Slot 0 (`0 .. frame_ctx`).
@@ -219,7 +217,7 @@ struct LiveDriver<'a> {
     pending_start_pos: usize,
     pending_tokens: Vec<u32>,
     /// Cached Slot-1 recurrent snapshot right after `system_ids` prefill.
-    slot1_prefix_snap: Option<Vec<(Slot, usize, Vec<u8>)>>,
+    slot1_prefix_snap: Option<SlotRecurrentSnapshot>,
 }
 
 impl<'a> LiveDriver<'a> {
@@ -268,7 +266,6 @@ impl<'a> LiveDriver<'a> {
             head_dim,
             frame_ctx,
             chunk_size: chunk_size.max(16),
-            system_prompt: sys_wrapped,
             system_ids,
             stop_ids,
             slot0_pos: 0,

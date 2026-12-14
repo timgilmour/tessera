@@ -9,6 +9,9 @@ use crate::{Engine, Error, Hooks, Row, TokenLogprob, VisualPrompt};
 use tessera_graph::Graph;
 use tessera_lower::Slot;
 
+/// Opaque snapshot of a slot's recurrent/short-conv kept buffers (`context <= 16`).
+pub struct SlotRecurrentSnapshot(Vec<(Slot, usize, Vec<u8>)>);
+
 /// Metadata for one kept KV buffer in the active lowered plan.
 #[derive(Clone, Copy, Debug)]
 pub struct KeptRowMeta {
@@ -342,7 +345,7 @@ impl Engine {
     pub fn capture_slot_recurrent(
         &mut self,
         slot_id: u32,
-    ) -> Result<Vec<(Slot, usize, Vec<u8>)>, Error> {
+    ) -> Result<SlotRecurrentSnapshot, Error> {
         self.runner.check_ready()?;
         let slices: Vec<(Slot, usize, usize)> = {
             let plan = self.runner.plan();
@@ -364,16 +367,16 @@ impl Engine {
             self.runner.held().download(slot, off, &mut buf)?;
             out.push((slot, off, buf));
         }
-        Ok(out)
+        Ok(SlotRecurrentSnapshot(out))
     }
 
     /// Restores a previously captured recurrent/short-conv snapshot onto its GPU slots.
     pub fn restore_slot_recurrent(
         &mut self,
-        snapshot: &[(Slot, usize, Vec<u8>)],
+        snapshot: &SlotRecurrentSnapshot,
     ) -> Result<(), Error> {
         self.runner.check_ready()?;
-        for (slot, off, buf) in snapshot {
+        for (slot, off, buf) in &snapshot.0 {
             self.runner.held_mut().upload_at(*slot, *off, buf)?;
         }
         Ok(())
