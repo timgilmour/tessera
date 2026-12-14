@@ -159,12 +159,6 @@ impl Search {
         out
     }
 
-    /// The first of `subdirs` that exists in `root`.
-    fn folder(&self, root: &Path) -> Option<PathBuf> {
-        let subdirs = expand(self.subdirs, ARCHES);
-        subdirs.iter().map(|s| root.join(s)).find(|d| d.is_dir())
-    }
-
     /// The newest library in `dir` with same-major builtins.
     #[cfg(windows)]
     pub(crate) fn pair(&self, dir: &Path) -> Option<Pair> {
@@ -197,6 +191,16 @@ impl Search {
         best.map(|b| b.1)
     }
 
+    /// First match for `each` across `self.subdirs` under `root`.
+    pub(crate) fn in_root<T>(&self, root: &Path, each: impl Fn(&Path) -> Option<T>) -> Option<T> {
+        let subdirs = expand(self.subdirs, ARCHES);
+        subdirs
+            .iter()
+            .map(|s| root.join(s))
+            .filter(|d| d.is_dir())
+            .find_map(|dir| each(&dir))
+    }
+
     /// Roots that exist, and what `each` finds in their folders.
     fn walk<T>(&self, each: impl Fn(&Path) -> Option<T>) -> (Vec<PathBuf>, Vec<T>) {
         let (mut checked, mut found) = (Vec::new(), Vec::new());
@@ -204,7 +208,9 @@ impl Search {
             if !root.is_dir() || checked.contains(&root) {
                 continue;
             }
-            found.extend(self.folder(&root).and_then(|dir| each(&dir)));
+            if let Some(hit) = self.in_root(&root, &each) {
+                found.push(hit);
+            }
             checked.push(root);
         }
         (checked, found)

@@ -1,6 +1,4 @@
-#[cfg(not(windows))]
-use crate::rtc_search::{Root, Search};
-use crate::rtc_search::{expand, pair_windows, versions};
+use crate::rtc_search::{Root, Search, expand, pair_windows, versions};
 use tessera_testkit::Scratch;
 
 #[test]
@@ -70,4 +68,27 @@ fn pairs_windows_builtins() {
     let pair = pair_windows(&dir, "nvrtc64_", "nvrtc-builtins64_").unwrap();
     assert!(pair.library.ends_with("nvrtc64_130_0.dll"));
     assert!(pair.builtins.ends_with("nvrtc-builtins64_130.dll"));
+}
+
+#[test]
+fn walks_past_empty_dot_subdir() {
+    let root = Scratch::new("rtc-search-dot-subdir");
+    let x64 = root.join("bin").join("x64");
+    std::fs::create_dir_all(&x64).unwrap();
+    for name in ["nvrtc64_130_0.dll", "nvrtc-builtins64_135.dll"] {
+        std::fs::write(x64.join(name), "").unwrap();
+    }
+    let search = Search {
+        noun: "CUDA toolkit",
+        homes: &[],
+        roots: &[Root::Fixed("/none")],
+        subdirs: &[".", "bin/x64", "bin"],
+        library: "nvrtc64_",
+        builtins: "nvrtc-builtins64_",
+    };
+    let pair = search
+        .in_root(&root, |dir| pair_windows(dir, search.library, search.builtins))
+        .unwrap();
+    assert!(pair.library.ends_with("nvrtc64_130_0.dll"));
+    assert!(pair.builtins.ends_with("nvrtc-builtins64_135.dll"));
 }
