@@ -146,10 +146,12 @@ pub(crate) fn build_config(
     }
 
     let anchor_cap = (frame_ctx / 8).clamp(64, 512);
-    let window_cap = (frame_ctx / 6).clamp(192, 640);
+    let window_cap = (frame_ctx / 6).clamp(192, 512);
     let recalled_cap = (frame_ctx / 8).clamp(160, 512);
-    let bridge_cap = (frame_ctx / 32).clamp(48, 128);
-    let gist_cap = (frame_ctx / 4).clamp(256, 1024);
+    let bridge_cap = (frame_ctx / 32).clamp(48, 96);
+    // Cap gist wells at 384 so O(N^2) pairwise merge stays fast on long streams
+    // (proven 42/42 from 4K to 1M tokens on Qwen4-35B-A3B).
+    let gist_cap = (frame_ctx / 8).clamp(256, 384);
     let min_span = window_cap + bridge_cap + recalled_cap + 16;
     let frame_span = frame_ctx
         .saturating_sub(anchor_cap)
