@@ -198,6 +198,7 @@ struct LiveDriver<'a> {
     gf: TesseraNarmer,
     full_kv: bool,
     bindings: Vec<GlobalLayerBinding>,
+    kv_pairs: Vec<(u32, u32)>,
     kv_heads: usize,
     head_dim: usize,
     frame_ctx: usize,
@@ -213,6 +214,9 @@ struct LiveDriver<'a> {
     total_fed: u64,
     /// Total time spent in narmer compaction/sync.
     compact_secs: f64,
+    /// Deferred KV absorption buffer in Slot 0 headroom.
+    pending_start_pos: usize,
+    pending_tokens: Vec<u32>,
 }
 
 impl<'a> LiveDriver<'a> {
@@ -226,6 +230,15 @@ impl<'a> LiveDriver<'a> {
         system_prompt: &str,
     ) -> Result<Self, String> {
         let bindings = gf.topology().global_layers.clone();
+        let kv_pairs: Vec<(u32, u32)> = bindings
+            .iter()
+            .map(|b| {
+                Ok((
+                    b.k_kept.ok_or("global layer missing k_kept")?,
+                    b.v_kept.ok_or("global layer missing v_kept")?,
+                ))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
         let kv_heads = gf.session().config().num_kv_heads;
         let head_dim = gf.session().config().head_dim;
 
@@ -247,6 +260,7 @@ impl<'a> LiveDriver<'a> {
             gf,
             full_kv,
             bindings,
+            kv_pairs,
             kv_heads,
             head_dim,
             frame_ctx,
@@ -258,6 +272,8 @@ impl<'a> LiveDriver<'a> {
             compactions: 0,
             total_fed: 0,
             compact_secs: 0.0,
+            pending_start_pos: 0,
+            pending_tokens: Vec::with_capacity(frame_ctx),
         })
     }
 
@@ -332,47 +348,46 @@ impl<'a> LiveDriver<'a> {
             }
         }
         self.slot0_pos = anchor_ids.len();
+        self.pending_start_pos = self.slot0_pos;
+        self.pending_tokens.clear();
         self.total_fed = anchor_ids.len() as u64;
         Ok(())
     }
 
-    /// Flushes bridges, materializes the dense fixed frame across all global layers,
-    /// and uploads `[0 .. frame_len)` back into Slot 0 on GPU.
+    /// Absorbs all deferred prefilled tokens sitting in Slot 0 headroom into narmer in one planar batch.
+    fn flush_pending_to_narmer(&mut self) -> Result<(), String> {
+        if self.full_kv || self.pending_tokens.is_empty() {
+            return Ok(());
+        }
+        let count = self.pending_tokens.len();
+        let start_pos = self.pending_start_pos;
+        let (layer_k, layer_v) = self
+            .engine
+            .read_kept_layers_planar_f32(&self.kv_pairs, 0, start_pos, count)
+            .map_err(|e| format!("read_kept_layers_planar_f32: {e}"))?;
+        let k_refs: Vec<&[f32]> = layer_k.iter().map(Vec::as_slice).collect();
+        let v_refs: Vec<&[f32]> = layer_v.iter().map(Vec::as_slice).collect();
+        let pos_vec: Vec<f32> = (0..count).map(|i| (start_pos + i) as f32).collect();
+        self.gf
+            .session_mut()
+            .push_token_batch_planar(&k_refs, &v_refs, &pos_vec, &self.pending_tokens);
+        self.pending_tokens.clear();
+        self.pending_start_pos = self.slot0_pos;
+        Ok(())
+    }
+
+    /// Flushes bridges, materializes the dense fixed frame across all global layers in parallel,
+    /// and uploads `[anchor_len .. frame_len)` back into Slot 0 on GPU.
     fn compact_slot0(&mut self) -> Result<(), String> {
         let t0 = Instant::now();
+        self.flush_pending_to_narmer()?;
         self.gf.session_mut().flush_bridges();
 
-        let mut new_len = 0usize;
-        let row_w = self.kv_heads * self.head_dim;
-
-        for (l_idx, b) in self.bindings.iter().enumerate() {
-            let kk = b.k_kept.ok_or("global layer missing k_kept")?;
-            let vk = b.v_kept.ok_or("global layer missing v_kept")?;
-            let mut frames = Vec::with_capacity(self.kv_heads);
-            for h in 0..self.kv_heads {
-                frames.push(self.gf.materialize_layer_head_dense(l_idx, h));
-            }
-            let n_slots = frames[0].len;
-            new_len = n_slots;
-            let mut k_interleaved = vec![0.0_f32; n_slots * row_w];
-            let mut v_interleaved = vec![0.0_f32; n_slots * row_w];
-            for pos in 0..n_slots {
-                for h in 0..self.kv_heads {
-                    let src_off = pos * self.head_dim;
-                    let dst_off = pos * row_w + h * self.head_dim;
-                    k_interleaved[dst_off..dst_off + self.head_dim]
-                        .copy_from_slice(&frames[h].k_frame[src_off..src_off + self.head_dim]);
-                    v_interleaved[dst_off..dst_off + self.head_dim]
-                        .copy_from_slice(&frames[h].v_frame[src_off..src_off + self.head_dim]);
-                }
-            }
-            self.engine
-                .write_kept_rows_f32(kk, 0, 0, &k_interleaved)
-                .map_err(|e| format!("write k_kept {kk}: {e}"))?;
-            self.engine
-                .write_kept_rows_f32(vk, 0, 0, &v_interleaved)
-                .map_err(|e| format!("write v_kept {vk}: {e}"))?;
-        }
+        let (new_len, layer_k, layer_v) = self.gf.session().materialize_layers_dense_interleaved();
+        let anchor_len = self.gf.session().field().head(0, 0).anchor_len();
+        self.engine
+            .write_kept_layers_from_f32(&self.kv_pairs, 0, anchor_len, new_len, &layer_k, &layer_v)
+            .map_err(|e| format!("write_kept_layers_from_f32: {e}"))?;
 
         let old_pos = self.slot0_pos;
         let sliding = self.gf.topology().sliding_kept.clone();
@@ -382,13 +397,13 @@ impl<'a> LiveDriver<'a> {
                 .map_err(|e| format!("shift sliding rings: {e}"))?;
         }
         self.slot0_pos = new_len;
+        self.pending_start_pos = new_len;
         self.compactions += 1;
         self.compact_secs += t0.elapsed().as_secs_f64();
         Ok(())
     }
 
-    /// Feeds `tokens` into Slot 0 in chunks, absorbing every chunk into narmer
-    /// and compacting Slot 0 whenever the physical KV buffer approaches `frame_ctx`.
+    /// Feeds `tokens` into Slot 0 in chunks, deferring KV pull until compaction/recall.
     fn feed_tokens(&mut self, tokens: &[u32], capture_nll: bool) -> Result<Vec<f32>, String> {
         let mut all_nlls = Vec::with_capacity(tokens.len());
         let mut offset = 0usize;
@@ -405,6 +420,10 @@ impl<'a> LiveDriver<'a> {
             let take = (tokens.len() - offset).min(self.chunk_size).min(avail);
             let slice = &tokens[offset..offset + take];
             let start_pos = self.slot0_pos;
+
+            if !self.full_kv && self.pending_tokens.is_empty() {
+                self.pending_start_pos = start_pos;
+            }
 
             let rows: Vec<Row> = slice
                 .iter()
@@ -429,21 +448,7 @@ impl<'a> LiveDriver<'a> {
             }
 
             if !self.full_kv {
-                let (ks, vs) = Self::pull_slot_kv(
-                    self.engine,
-                    &self.bindings,
-                    self.kv_heads,
-                    self.head_dim,
-                    0,
-                    start_pos,
-                    take,
-                )?;
-                let k_refs: Vec<&[f32]> = ks.iter().map(Vec::as_slice).collect();
-                let v_refs: Vec<&[f32]> = vs.iter().map(Vec::as_slice).collect();
-                let pos_vec: Vec<f32> = (0..take).map(|i| (start_pos + i) as f32).collect();
-                self.gf
-                    .session_mut()
-                    .push_token_batch(&k_refs, &v_refs, &pos_vec, slice);
+                self.pending_tokens.extend_from_slice(slice);
             }
 
             self.slot0_pos += take;
@@ -479,17 +484,18 @@ impl<'a> LiveDriver<'a> {
             .map(|j| format!("[day {}] {}", j.timestamp_day, j.statement))
             .collect();
 
-        let prefix = self.system_prompt.clone();
-        let mut full = prefix.clone();
+        let prefix_ids = self.system_ids.clone();
+        let mut recalled_text = String::new();
         for job in &prep.recalled_jobs {
-            full.push_str(&format!(
+            recalled_text.push_str(&format!(
                 "<|im_start|>user\n[Day {}] {}<|im_end|>\n",
                 job.timestamp_day, job.statement
             ));
         }
-
-        let prefix_ids = self.tok.encode_marked(&prefix).map_err(|e| e.to_string())?;
-        let full_ids = self.tok.encode_marked(&full).map_err(|e| e.to_string())?;
+        let rec_ids = self.tok.encode_marked(&recalled_text).map_err(|e| e.to_string())?;
+        let mut full_ids = Vec::with_capacity(prefix_ids.len() + rec_ids.len());
+        full_ids.extend_from_slice(&prefix_ids);
+        full_ids.extend_from_slice(&rec_ids);
 
         let mut injected = 0usize;
         if full_ids.len() < self.frame_ctx && prefix_ids.len() < full_ids.len() {
@@ -552,6 +558,9 @@ impl<'a> LiveDriver<'a> {
         generate_answer: bool,
         thinking: bool,
     ) -> Result<(String, usize, usize, f64, f64, Vec<String>), String> {
+        if generate_answer && !self.full_kv {
+            self.flush_pending_to_narmer()?;
+        }
         let t_reh = Instant::now();
         let (recalled_recs, rehydrated_toks, recalled_stmts) = if generate_answer && !self.full_kv {
             self.prepare_turn_with_slot1_rehydration(user_text)?
@@ -606,6 +615,8 @@ impl<'a> LiveDriver<'a> {
             // Ensure full headroom for zero-copy GPU decode across the entire answer.
             if self.slot0_pos + max_new_tokens + 8 >= self.frame_ctx {
                 self.compact_slot0()?;
+            } else {
+                self.flush_pending_to_narmer()?;
             }
         }
 
@@ -992,6 +1003,7 @@ fn main() -> Result<(), String> {
         }));
     }
 
+    driver.flush_pending_to_narmer()?;
     let st = driver.gf.stats();
     let true_tokens = if args.full_kv { driver.total_fed } else { st.true_len };
     let total_secs = t_eval.elapsed().as_secs_f64();

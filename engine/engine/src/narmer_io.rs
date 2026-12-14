@@ -150,6 +150,167 @@ impl Engine {
         Ok(())
     }
 
+    /// Downloads `[start_pos .. start_pos + count)` across all `(k_kept, v_kept)` global layer pairs
+    /// on `slot_id` and converts BF16/F32 -> F32 in parallel across layers (zero per-token transpose).
+    pub fn read_kept_layers_planar_f32(
+        &mut self,
+        kv_pairs: &[(u32, u32)],
+        slot_id: u32,
+        start_pos: usize,
+        count: usize,
+    ) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>), Error> {
+        let n_layers = kv_pairs.len();
+        if count == 0 || n_layers == 0 {
+            return Ok((vec![Vec::new(); n_layers], vec![Vec::new(); n_layers]));
+        }
+        self.runner.check_ready()?;
+        let mut raw_pairs: Vec<(Vec<u8>, Vec<u8>, &'static str, usize)> =
+            Vec::with_capacity(n_layers);
+        for &(kk, vk) in kv_pairs {
+            let k_meta = self.kept_row_meta(kk).ok_or(Error::RowPlace)?;
+            let v_meta = self.kept_row_meta(vk).ok_or(Error::RowPlace)?;
+            if slot_id >= k_meta.slots
+                || slot_id >= v_meta.slots
+                || start_pos + count > k_meta.context as usize
+                || start_pos + count > v_meta.context as usize
+            {
+                return Err(Error::RowPlace);
+            }
+            let width = k_meta.width as usize;
+            let row_base = (slot_id as usize) * (k_meta.context as usize) + start_pos;
+            let k_off = k_meta.slot.form.offset(row_base * width);
+            let k_len = k_meta.slot.form.bytes(count * width);
+            let v_off = v_meta.slot.form.offset(row_base * width);
+            let v_len = v_meta.slot.form.bytes(count * width);
+
+            let mut k_raw = vec![0u8; k_len];
+            let mut v_raw = vec![0u8; v_len];
+            self.runner.held().download(k_meta.slot, k_off, &mut k_raw)?;
+            self.runner.held().download(v_meta.slot, v_off, &mut v_raw)?;
+            raw_pairs.push((k_raw, v_raw, k_meta.form, count * width));
+        }
+
+        let decode = |raw: &[u8], form: &'static str, elems: usize| -> Result<Vec<f32>, Error> {
+            let mut out = vec![0.0_f32; elems];
+            match form {
+                "bf16" => {
+                    for (dst, chunk) in out.iter_mut().zip(raw.chunks_exact(2)) {
+                        *dst = bf16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
+                    }
+                }
+                "f32" => {
+                    for (dst, chunk) in out.iter_mut().zip(raw.chunks_exact(4)) {
+                        *dst = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    }
+                }
+                _ => return Err(Error::Rows),
+            }
+            Ok(out)
+        };
+
+        let decoded: Vec<Result<(Vec<f32>, Vec<f32>), Error>> = std::thread::scope(|s| {
+            let handles: Vec<_> = raw_pairs
+                .iter()
+                .map(|(kr, vr, form, elems)| {
+                    let form = *form;
+                    let elems = *elems;
+                    s.spawn(move || Ok((decode(kr, form, elems)?, decode(vr, form, elems)?)))
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+        let mut layer_k = Vec::with_capacity(n_layers);
+        let mut layer_v = Vec::with_capacity(n_layers);
+        for res in decoded {
+            let (k, v) = res?;
+            layer_k.push(k);
+            layer_v.push(v);
+        }
+        Ok((layer_k, layer_v))
+    }
+
+    /// Encodes `[start_slot .. n_slots)` across all `(k_kept, v_kept)` global layer pairs in parallel
+    /// and uploads directly into `slot_id` starting at `start_slot` (skipping immutable anchor rows).
+    pub fn write_kept_layers_from_f32(
+        &mut self,
+        kv_pairs: &[(u32, u32)],
+        slot_id: u32,
+        start_slot: usize,
+        n_slots: usize,
+        layer_k: &[Vec<f32>],
+        layer_v: &[Vec<f32>],
+    ) -> Result<(), Error> {
+        let n_layers = kv_pairs.len();
+        if n_layers == 0 || start_slot >= n_slots {
+            return Ok(());
+        }
+        self.runner.check_ready()?;
+        let mut metas = Vec::with_capacity(n_layers);
+        for &(kk, vk) in kv_pairs {
+            let km = self.kept_row_meta(kk).ok_or(Error::RowPlace)?;
+            let vm = self.kept_row_meta(vk).ok_or(Error::RowPlace)?;
+            if slot_id >= km.slots
+                || slot_id >= vm.slots
+                || n_slots > km.context as usize
+                || n_slots > vm.context as usize
+            {
+                return Err(Error::RowPlace);
+            }
+            metas.push((km, vm));
+        }
+
+        let encode = |data: &[f32], form: &'static str| -> Result<Vec<u8>, Error> {
+            match form {
+                "bf16" => {
+                    let mut buf = vec![0u8; data.len() * 2];
+                    for (&v, dst) in data.iter().zip(buf.chunks_exact_mut(2)) {
+                        let b = f32_to_bf16(v).to_le_bytes();
+                        dst[0] = b[0];
+                        dst[1] = b[1];
+                    }
+                    Ok(buf)
+                }
+                "f32" => {
+                    let mut buf = vec![0u8; data.len() * 4];
+                    for (&v, dst) in data.iter().zip(buf.chunks_exact_mut(4)) {
+                        dst.copy_from_slice(&v.to_le_bytes());
+                    }
+                    Ok(buf)
+                }
+                _ => Err(Error::Rows),
+            }
+        };
+
+        let encoded: Vec<Result<(Vec<u8>, Vec<u8>), Error>> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..n_layers)
+                .map(|l| {
+                    let width = metas[l].0.width as usize;
+                    let k_form = metas[l].0.form;
+                    let v_form = metas[l].1.form;
+                    let off = start_slot * width;
+                    let end = n_slots * width;
+                    let ks = &layer_k[l][off..end];
+                    let vs = &layer_v[l][off..end];
+                    s.spawn(move || Ok((encode(ks, k_form)?, encode(vs, v_form)?)))
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+        for (l, res) in encoded.into_iter().enumerate() {
+            let (k_bytes, v_bytes) = res?;
+            let (km, vm) = metas[l];
+            let width = km.width as usize;
+            let row_base = (slot_id as usize) * (km.context as usize) + start_slot;
+            let k_off = km.slot.form.offset(row_base * width);
+            let v_off = vm.slot.form.offset(row_base * width);
+            self.runner.held_mut().upload_at(km.slot, k_off, &k_bytes)?;
+            self.runner.held_mut().upload_at(vm.slot, v_off, &v_bytes)?;
+        }
+        Ok(())
+    }
+
     /// Zeros all recurrent and short-conv kept buffers (`context <= 16`: DeltaNet, Conv, SSM)
     /// for `slot_id` so an ephemeral scratch slot starts clean at pos 0.
     pub fn reset_slot_recurrent(&mut self, slot_id: u32) -> Result<(), Error> {
