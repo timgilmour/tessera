@@ -15,6 +15,7 @@ use tessera_bundle::Overrides;
 use tessera_engine::form::BF16_FORM;
 use tessera_engine::progress::Progress;
 use tessera_engine::{Engine, Pins, PleStore, Recipe, Row, Steps};
+use tessera_lower::Slot;
 use tessera_narmer::{GlobalLayerBinding, RehydratePrompt, TesseraNarmer};
 use tessera_tokenize::hf::Hf;
 
@@ -217,6 +218,8 @@ struct LiveDriver<'a> {
     /// Deferred KV absorption buffer in Slot 0 headroom.
     pending_start_pos: usize,
     pending_tokens: Vec<u32>,
+    /// Cached Slot-1 recurrent snapshot right after `system_ids` prefill.
+    slot1_prefix_snap: Option<Vec<(Slot, usize, Vec<u8>)>>,
 }
 
 impl<'a> LiveDriver<'a> {
@@ -274,6 +277,7 @@ impl<'a> LiveDriver<'a> {
             compact_secs: 0.0,
             pending_start_pos: 0,
             pending_tokens: Vec::with_capacity(frame_ctx),
+            slot1_prefix_snap: None,
         })
     }
 
@@ -346,6 +350,27 @@ impl<'a> LiveDriver<'a> {
             for (i, (k, v)) in ks.iter().zip(vs.iter()).enumerate() {
                 self.gf.session_mut().push_anchor_token(k, v, i as f32);
             }
+            // Pre-populate Slot 1 with the immutable system prompt once and capture its recurrent snapshot.
+            self.engine
+                .reset_slot_recurrent(1)
+                .map_err(|e| format!("reset slot 1 anchor: {e}"))?;
+            let slot1_rows: Vec<Row> = anchor_ids
+                .iter()
+                .enumerate()
+                .map(|(i, &token)| Row {
+                    slot: 1,
+                    token,
+                    position: i as u32,
+                })
+                .collect();
+            self.engine
+                .prefill_rows_only(&slot1_rows)
+                .map_err(|e| format!("slot 1 anchor prefill: {e}"))?;
+            let snap = self
+                .engine
+                .capture_slot_recurrent(1)
+                .map_err(|e| format!("capture slot 1 prefix: {e}"))?;
+            self.slot1_prefix_snap = Some(snap);
         }
         self.slot0_pos = anchor_ids.len();
         self.pending_start_pos = self.slot0_pos;
@@ -499,41 +524,65 @@ impl<'a> LiveDriver<'a> {
 
         let mut injected = 0usize;
         if full_ids.len() < self.frame_ctx && prefix_ids.len() < full_ids.len() {
-            self.engine
-                .reset_slot_recurrent(1)
-                .map_err(|e| format!("reset slot 1: {e}"))?;
-            let rows: Vec<Row> = full_ids
-                .iter()
-                .enumerate()
-                .map(|(i, &token)| Row {
-                    slot: 1,
-                    token,
-                    position: i as u32,
-                })
-                .collect();
-            self.engine
-                .prefill_rows_only(&rows)
-                .map_err(|e| format!("slot 1 rehydrate prefill: {e}"))?;
-
             let stmt_start = prefix_ids.len();
             let stmt_len = (full_ids.len() - stmt_start).min(self.gf.session().config().recalled_cap);
-            let (ks, vs) = Self::pull_slot_kv(
-                self.engine,
-                &self.bindings,
-                self.kv_heads,
-                self.head_dim,
-                1,
-                stmt_start,
-                stmt_len,
-            )?;
+            if let Some(ref snap) = self.slot1_prefix_snap {
+                self.engine
+                    .restore_slot_recurrent(snap)
+                    .map_err(|e| format!("restore slot 1 prefix: {e}"))?;
+                let rows: Vec<Row> = rec_ids
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &token)| Row {
+                        slot: 1,
+                        token,
+                        position: (stmt_start + i) as u32,
+                    })
+                    .collect();
+                self.engine
+                    .prefill_rows_only(&rows)
+                    .map_err(|e| format!("slot 1 rehydrate suffix prefill: {e}"))?;
+            } else {
+                self.engine
+                    .reset_slot_recurrent(1)
+                    .map_err(|e| format!("reset slot 1: {e}"))?;
+                let rows: Vec<Row> = full_ids
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &token)| Row {
+                        slot: 1,
+                        token,
+                        position: i as u32,
+                    })
+                    .collect();
+                self.engine
+                    .prefill_rows_only(&rows)
+                    .map_err(|e| format!("slot 1 rehydrate prefill: {e}"))?;
+            }
+
+            let (layer_k, layer_v) = self
+                .engine
+                .read_kept_layers_planar_f32(&self.kv_pairs, 1, stmt_start, stmt_len)
+                .map_err(|e| format!("read slot 1 planar: {e}"))?;
+            let row_w = self.kv_heads * self.head_dim;
+            let full_w = self.kv_pairs.len() * row_w;
+            let mut k_tok = vec![0.0_f32; full_w];
+            let mut v_tok = vec![0.0_f32; full_w];
             let last_true_pos = prep
                 .recalled_jobs
                 .last()
                 .map_or(0, |j| j.true_pos);
             for i in 0..stmt_len {
+                for l in 0..self.kv_pairs.len() {
+                    let l_off = l * row_w;
+                    k_tok[l_off..l_off + row_w]
+                        .copy_from_slice(&layer_k[l][i * row_w..(i + 1) * row_w]);
+                    v_tok[l_off..l_off + row_w]
+                        .copy_from_slice(&layer_v[l][i * row_w..(i + 1) * row_w]);
+                }
                 self.gf.session_mut().field_mut().push_recalled_token(
-                    &ks[i],
-                    &vs[i],
+                    &k_tok,
+                    &v_tok,
                     (stmt_start + i) as f32,
                     last_true_pos,
                 );

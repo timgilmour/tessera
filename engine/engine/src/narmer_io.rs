@@ -337,6 +337,48 @@ impl Engine {
         Ok(())
     }
 
+    /// Captures all recurrent/short-conv kept buffers (`context <= 16`) for `slot_id`
+    /// so a cached prefix (e.g. Slot-1 system prompt) can be restored without re-prefilling.
+    pub fn capture_slot_recurrent(
+        &mut self,
+        slot_id: u32,
+    ) -> Result<Vec<(Slot, usize, Vec<u8>)>, Error> {
+        self.runner.check_ready()?;
+        let slices: Vec<(Slot, usize, usize)> = {
+            let plan = self.runner.plan();
+            plan.kept
+                .iter()
+                .zip(&plan.kept_info)
+                .filter(|(_, info)| info.context <= 16 && slot_id < info.slots)
+                .filter_map(|(&(_, s), info)| {
+                    let stride = (info.context as usize).max(1) * (info.width as usize);
+                    let off = s.form.offset(slot_id as usize * stride);
+                    let len = s.form.bytes(stride);
+                    (len > 0).then_some((s, off, len))
+                })
+                .collect()
+        };
+        let mut out = Vec::with_capacity(slices.len());
+        for (slot, off, len) in slices {
+            let mut buf = vec![0u8; len];
+            self.runner.held().download(slot, off, &mut buf)?;
+            out.push((slot, off, buf));
+        }
+        Ok(out)
+    }
+
+    /// Restores a previously captured recurrent/short-conv snapshot onto its GPU slots.
+    pub fn restore_slot_recurrent(
+        &mut self,
+        snapshot: &[(Slot, usize, Vec<u8>)],
+    ) -> Result<(), Error> {
+        self.runner.check_ready()?;
+        for (slot, off, buf) in snapshot {
+            self.runner.held_mut().upload_at(*slot, *off, buf)?;
+        }
+        Ok(())
+    }
+
     /// Shifts trailing sliding-window K/V ring rows on `slot_id` when Narmer compaction
     /// rewinds the slot's logical cursor from `old_pos` to `new_pos`.
     pub fn shift_sliding_rings(
