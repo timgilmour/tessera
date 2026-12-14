@@ -408,14 +408,12 @@ impl<'a> LiveDriver<'a> {
                     start_pos,
                     take,
                 )?;
-                for i in 0..take {
-                    self.gf.session_mut().push_token(
-                        &ks[i],
-                        &vs[i],
-                        (start_pos + i) as f32,
-                        slice[i],
-                    );
-                }
+                let k_refs: Vec<&[f32]> = ks.iter().map(Vec::as_slice).collect();
+                let v_refs: Vec<&[f32]> = vs.iter().map(Vec::as_slice).collect();
+                let pos_vec: Vec<f32> = (0..take).map(|i| (start_pos + i) as f32).collect();
+                self.gf
+                    .session_mut()
+                    .push_token_batch(&k_refs, &v_refs, &pos_vec, slice);
             }
 
             self.slot0_pos += take;
@@ -605,14 +603,15 @@ impl<'a> LiveDriver<'a> {
                         batch_start,
                         count,
                     )?;
-                    for (i, &tok_id) in fed_decode_tokens.iter().enumerate() {
-                        self.gf.session_mut().push_token(
-                            &ks[i],
-                            &vs[i],
-                            (batch_start + i) as f32,
-                            tok_id,
-                        );
-                    }
+                    let k_refs: Vec<&[f32]> = ks.iter().map(Vec::as_slice).collect();
+                    let v_refs: Vec<&[f32]> = vs.iter().map(Vec::as_slice).collect();
+                    let pos_vec: Vec<f32> = (0..count).map(|i| (batch_start + i) as f32).collect();
+                    self.gf.session_mut().push_token_batch(
+                        &k_refs,
+                        &v_refs,
+                        &pos_vec,
+                        &fed_decode_tokens,
+                    );
                     fed_decode_tokens.clear();
                 }
                 self.compact_slot0()?;
@@ -656,14 +655,15 @@ impl<'a> LiveDriver<'a> {
                 batch_start,
                 count,
             )?;
-            for (i, &tok_id) in fed_decode_tokens.iter().enumerate() {
-                self.gf.session_mut().push_token(
-                    &ks[i],
-                    &vs[i],
-                    (batch_start + i) as f32,
-                    tok_id,
-                );
-            }
+            let k_refs: Vec<&[f32]> = ks.iter().map(Vec::as_slice).collect();
+            let v_refs: Vec<&[f32]> = vs.iter().map(Vec::as_slice).collect();
+            let pos_vec: Vec<f32> = (0..count).map(|i| (batch_start + i) as f32).collect();
+            self.gf.session_mut().push_token_batch(
+                &k_refs,
+                &v_refs,
+                &pos_vec,
+                &fed_decode_tokens,
+            );
         }
         // Close assistant turn cleanly in Slot 0 before next user turn.
         if let Ok(close_ids) = self.tok.encode_marked("<|im_end|>\n")
