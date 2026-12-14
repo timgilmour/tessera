@@ -12,6 +12,42 @@ use tessera_lower::Slot;
 /// Opaque snapshot of a slot's recurrent/short-conv kept buffers (`context <= 16`).
 pub struct SlotRecurrentSnapshot(Vec<(Slot, usize, Vec<u8>)>);
 
+/// Reusable host staging buffers for planar kept-KV downloads/uploads (eliminates repeated
+/// multi-MB `mmap`/`munmap` TLB shootdowns across compactions).
+#[derive(Default)]
+pub struct NarmerIoScratch {
+    raw_k: Vec<Vec<u8>>,
+    raw_v: Vec<Vec<u8>>,
+    pub layer_k: Vec<Vec<f32>>,
+    pub layer_v: Vec<Vec<f32>>,
+    enc_k: Vec<Vec<u8>>,
+    enc_v: Vec<Vec<u8>>,
+}
+
+impl NarmerIoScratch {
+    pub fn new(n_layers: usize) -> Self {
+        Self {
+            raw_k: vec![Vec::new(); n_layers],
+            raw_v: vec![Vec::new(); n_layers],
+            layer_k: vec![Vec::new(); n_layers],
+            layer_v: vec![Vec::new(); n_layers],
+            enc_k: vec![Vec::new(); n_layers],
+            enc_v: vec![Vec::new(); n_layers],
+        }
+    }
+
+    fn ensure_layers(&mut self, n: usize) {
+        if self.raw_k.len() < n {
+            self.raw_k.resize_with(n, Vec::new);
+            self.raw_v.resize_with(n, Vec::new);
+            self.layer_k.resize_with(n, Vec::new);
+            self.layer_v.resize_with(n, Vec::new);
+            self.enc_k.resize_with(n, Vec::new);
+            self.enc_v.resize_with(n, Vec::new);
+        }
+    }
+}
+
 /// Metadata for one kept KV buffer in the active lowered plan.
 #[derive(Clone, Copy, Debug)]
 pub struct KeptRowMeta {
@@ -150,6 +186,242 @@ impl Engine {
         self.runner
             .held_mut()
             .upload_at(meta.slot, byte_off, &raw)?;
+        Ok(())
+    }
+
+    /// Downloads `[start_pos .. start_pos + count)` across all `(k_kept, v_kept)` global layer pairs
+    /// into reusable `scratch.layer_k` / `scratch.layer_v` buffers (zero per-compaction mmap/munmap).
+    pub fn read_kept_layers_planar_f32_into(
+        &mut self,
+        kv_pairs: &[(u32, u32)],
+        slot_id: u32,
+        start_pos: usize,
+        count: usize,
+        scratch: &mut NarmerIoScratch,
+    ) -> Result<(), Error> {
+        let n_layers = kv_pairs.len();
+        scratch.ensure_layers(n_layers);
+        if count == 0 || n_layers == 0 {
+            for l in 0..n_layers {
+                scratch.layer_k[l].clear();
+                scratch.layer_v[l].clear();
+            }
+            return Ok(());
+        }
+        self.runner.check_ready()?;
+        let mut meta_info: Vec<(&'static str, usize)> = Vec::with_capacity(n_layers);
+        for (l, &(kk, vk)) in kv_pairs.iter().enumerate() {
+            let k_meta = self.kept_row_meta(kk).ok_or(Error::RowPlace)?;
+            let v_meta = self.kept_row_meta(vk).ok_or(Error::RowPlace)?;
+            if slot_id >= k_meta.slots
+                || slot_id >= v_meta.slots
+                || start_pos + count > k_meta.context as usize
+                || start_pos + count > v_meta.context as usize
+            {
+                return Err(Error::RowPlace);
+            }
+            let width = k_meta.width as usize;
+            let row_base = (slot_id as usize) * (k_meta.context as usize) + start_pos;
+            let k_off = k_meta.slot.form.offset(row_base * width);
+            let k_len = k_meta.slot.form.bytes(count * width);
+            let v_off = v_meta.slot.form.offset(row_base * width);
+            let v_len = v_meta.slot.form.bytes(count * width);
+
+            if scratch.raw_k[l].len() < k_len {
+                scratch.raw_k[l].resize(k_len, 0);
+            }
+            if scratch.raw_v[l].len() < v_len {
+                scratch.raw_v[l].resize(v_len, 0);
+            }
+            self.runner
+                .held()
+                .download(k_meta.slot, k_off, &mut scratch.raw_k[l][..k_len])?;
+            self.runner
+                .held()
+                .download(v_meta.slot, v_off, &mut scratch.raw_v[l][..v_len])?;
+            meta_info.push((k_meta.form, count * width));
+        }
+
+        let decode_into = |raw: &[u8], form: &'static str, elems: usize, out: &mut Vec<f32>| -> Result<(), Error> {
+            out.clear();
+            out.reserve(elems);
+            match form {
+                "bf16" => {
+                    let spare = out.spare_capacity_mut();
+                    let mut i = 0usize;
+                    let mut chunks = raw[..elems * 2].chunks_exact(16);
+                    for c in &mut chunks {
+                        for k in 0..8 {
+                            let bits = u16::from_le_bytes([c[k * 2], c[k * 2 + 1]]);
+                            spare[i + k].write(bf16_to_f32(bits));
+                        }
+                        i += 8;
+                    }
+                    for c in chunks.remainder().chunks_exact(2) {
+                        spare[i].write(bf16_to_f32(u16::from_le_bytes([c[0], c[1]])));
+                        i += 1;
+                    }
+                    unsafe { out.set_len(elems) };
+                }
+                "f32" => {
+                    let spare = out.spare_capacity_mut();
+                    for (dst, chunk) in spare.iter_mut().zip(raw[..elems * 4].chunks_exact(4)) {
+                        dst.write(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                    }
+                    unsafe { out.set_len(elems) };
+                }
+                _ => return Err(Error::Rows),
+            }
+            Ok(())
+        };
+
+        let raw_k = &scratch.raw_k[..n_layers];
+        let raw_v = &scratch.raw_v[..n_layers];
+        let layer_k = &mut scratch.layer_k[..n_layers];
+        let layer_v = &mut scratch.layer_v[..n_layers];
+
+        if count < 128 {
+            for l in 0..n_layers {
+                let (form, elems) = meta_info[l];
+                decode_into(&raw_k[l], form, elems, &mut layer_k[l])?;
+                decode_into(&raw_v[l], form, elems, &mut layer_v[l])?;
+            }
+        } else {
+            let results: Vec<Result<(), Error>> = std::thread::scope(|s| {
+                let handles: Vec<_> = raw_k
+                    .iter()
+                    .zip(raw_v.iter())
+                    .zip(layer_k.iter_mut().zip(layer_v.iter_mut()))
+                    .zip(meta_info.iter())
+                    .map(|(((rk, rv), (lk, lv)), &(form, elems))| {
+                        s.spawn(move || {
+                            decode_into(rk, form, elems, lk)?;
+                            decode_into(rv, form, elems, lv)?;
+                            Ok(())
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            for r in results {
+                r?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Encodes `[start_slot .. n_slots)` into reusable `scratch` buffers and uploads to GPU.
+    pub fn write_kept_layers_from_f32_scratch(
+        &mut self,
+        kv_pairs: &[(u32, u32)],
+        slot_id: u32,
+        start_slot: usize,
+        n_slots: usize,
+        layer_k: &[Vec<f32>],
+        layer_v: &[Vec<f32>],
+        scratch: &mut NarmerIoScratch,
+    ) -> Result<(), Error> {
+        let n_layers = kv_pairs.len();
+        if n_layers == 0 || start_slot >= n_slots {
+            return Ok(());
+        }
+        scratch.ensure_layers(n_layers);
+        self.runner.check_ready()?;
+        let mut metas = Vec::with_capacity(n_layers);
+        for &(kk, vk) in kv_pairs {
+            let km = self.kept_row_meta(kk).ok_or(Error::RowPlace)?;
+            let vm = self.kept_row_meta(vk).ok_or(Error::RowPlace)?;
+            if slot_id >= km.slots
+                || slot_id >= vm.slots
+                || n_slots > km.context as usize
+                || n_slots > vm.context as usize
+            {
+                return Err(Error::RowPlace);
+            }
+            metas.push((km, vm));
+        }
+
+        let encode_into = |data: &[f32], form: &'static str, buf: &mut Vec<u8>| -> Result<usize, Error> {
+            match form {
+                "bf16" => {
+                    let byte_len = data.len() * 2;
+                    buf.clear();
+                    buf.reserve(byte_len);
+                    let spare = buf.spare_capacity_mut();
+                    for (idx, &v) in data.iter().enumerate() {
+                        let b = f32_to_bf16(v).to_le_bytes();
+                        spare[idx * 2].write(b[0]);
+                        spare[idx * 2 + 1].write(b[1]);
+                    }
+                    unsafe { buf.set_len(byte_len) };
+                    Ok(byte_len)
+                }
+                "f32" => {
+                    let byte_len = data.len() * 4;
+                    buf.clear();
+                    buf.reserve(byte_len);
+                    let spare = buf.spare_capacity_mut();
+                    for (idx, &v) in data.iter().enumerate() {
+                        let b = v.to_le_bytes();
+                        for k in 0..4 {
+                            spare[idx * 4 + k].write(b[k]);
+                        }
+                    }
+                    unsafe { buf.set_len(byte_len) };
+                    Ok(byte_len)
+                }
+                _ => Err(Error::Rows),
+            }
+        };
+
+        let n_rows = n_slots - start_slot;
+        let enc_k = &mut scratch.enc_k[..n_layers];
+        let enc_v = &mut scratch.enc_v[..n_layers];
+        if n_rows < 128 {
+            for l in 0..n_layers {
+                let width = metas[l].0.width as usize;
+                let off = start_slot * width;
+                let end = n_slots * width;
+                encode_into(&layer_k[l][off..end], metas[l].0.form, &mut enc_k[l])?;
+                encode_into(&layer_v[l][off..end], metas[l].1.form, &mut enc_v[l])?;
+            }
+        } else {
+            let results: Vec<Result<(), Error>> = std::thread::scope(|s| {
+                let handles: Vec<_> = enc_k
+                    .iter_mut()
+                    .zip(enc_v.iter_mut())
+                    .enumerate()
+                    .map(|(l, (ek, ev))| {
+                        let width = metas[l].0.width as usize;
+                        let k_form = metas[l].0.form;
+                        let v_form = metas[l].1.form;
+                        let off = start_slot * width;
+                        let end = n_slots * width;
+                        let ks = &layer_k[l][off..end];
+                        let vs = &layer_v[l][off..end];
+                        s.spawn(move || {
+                            encode_into(ks, k_form, ek)?;
+                            encode_into(vs, v_form, ev)?;
+                            Ok(())
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            for r in results {
+                r?;
+            }
+        }
+
+        for l in 0..n_layers {
+            let (km, vm) = metas[l];
+            let width = km.width as usize;
+            let row_base = (slot_id as usize) * (km.context as usize) + start_slot;
+            let k_off = km.slot.form.offset(row_base * width);
+            let v_off = vm.slot.form.offset(row_base * width);
+            self.runner.held_mut().upload_at(km.slot, k_off, &enc_k[l])?;
+            self.runner.held_mut().upload_at(vm.slot, v_off, &enc_v[l])?;
+        }
         Ok(())
     }
 

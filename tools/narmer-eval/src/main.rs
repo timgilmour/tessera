@@ -14,7 +14,7 @@ use narmer_core::{NarmerConfig, OperatingMode, RehydratedToken, RopeLayout};
 use tessera_bundle::Overrides;
 use tessera_engine::form::BF16_FORM;
 use tessera_engine::progress::Progress;
-use tessera_engine::{Engine, Pins, PleStore, Recipe, Row, SlotRecurrentSnapshot, Steps};
+use tessera_engine::{Engine, NarmerIoScratch, Pins, PleStore, Recipe, Row, SlotRecurrentSnapshot, Steps};
 use tessera_narmer::{GlobalLayerBinding, RehydratePrompt, TesseraNarmer};
 use tessera_tokenize::hf::Hf;
 
@@ -218,6 +218,8 @@ struct LiveDriver<'a> {
     pending_tokens: Vec<u32>,
     /// Cached Slot-1 recurrent snapshot right after `system_ids` prefill.
     slot1_prefix_snap: Option<SlotRecurrentSnapshot>,
+    /// Reusable host staging buffers for zero-mmap planar KV I/O.
+    io_scratch: NarmerIoScratch,
 }
 
 impl<'a> LiveDriver<'a> {
@@ -255,6 +257,7 @@ impl<'a> LiveDriver<'a> {
         let sys_wrapped = format!("<|im_start|>system\n{system_prompt}<|im_end|>\n");
         let system_ids = tok.encode_marked(&sys_wrapped).map_err(|e| e.to_string())?;
 
+        let n_layers = kv_pairs.len();
         Ok(Self {
             engine,
             tok,
@@ -275,6 +278,7 @@ impl<'a> LiveDriver<'a> {
             pending_start_pos: 0,
             pending_tokens: Vec::with_capacity(frame_ctx),
             slot1_prefix_snap: None,
+            io_scratch: NarmerIoScratch::new(n_layers),
         })
     }
 
@@ -383,12 +387,17 @@ impl<'a> LiveDriver<'a> {
         }
         let count = self.pending_tokens.len();
         let start_pos = self.pending_start_pos;
-        let (layer_k, layer_v) = self
-            .engine
-            .read_kept_layers_planar_f32(&self.kv_pairs, 0, start_pos, count)
-            .map_err(|e| format!("read_kept_layers_planar_f32: {e}"))?;
-        let k_refs: Vec<&[f32]> = layer_k.iter().map(Vec::as_slice).collect();
-        let v_refs: Vec<&[f32]> = layer_v.iter().map(Vec::as_slice).collect();
+        self.engine
+            .read_kept_layers_planar_f32_into(&self.kv_pairs, 0, start_pos, count, &mut self.io_scratch)
+            .map_err(|e| format!("read_kept_layers_planar_f32_into: {e}"))?;
+        let k_refs: Vec<&[f32]> = self.io_scratch.layer_k[..self.kv_pairs.len()]
+            .iter()
+            .map(Vec::as_slice)
+            .collect();
+        let v_refs: Vec<&[f32]> = self.io_scratch.layer_v[..self.kv_pairs.len()]
+            .iter()
+            .map(Vec::as_slice)
+            .collect();
         let pos_vec: Vec<f32> = (0..count).map(|i| (start_pos + i) as f32).collect();
         self.gf
             .session_mut()
@@ -408,8 +417,16 @@ impl<'a> LiveDriver<'a> {
         let (new_len, layer_k, layer_v) = self.gf.session().materialize_layers_dense_interleaved();
         let anchor_len = self.gf.session().field().head(0, 0).anchor_len();
         self.engine
-            .write_kept_layers_from_f32(&self.kv_pairs, 0, anchor_len, new_len, &layer_k, &layer_v)
-            .map_err(|e| format!("write_kept_layers_from_f32: {e}"))?;
+            .write_kept_layers_from_f32_scratch(
+                &self.kv_pairs,
+                0,
+                anchor_len,
+                new_len,
+                &layer_k,
+                &layer_v,
+                &mut self.io_scratch,
+            )
+            .map_err(|e| format!("write_kept_layers_from_f32_scratch: {e}"))?;
 
         let old_pos = self.slot0_pos;
         let sliding = self.gf.topology().sliding_kept.clone();
