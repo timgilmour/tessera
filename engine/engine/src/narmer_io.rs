@@ -194,34 +194,55 @@ impl Engine {
         }
 
         let decode = |raw: &[u8], form: &'static str, elems: usize| -> Result<Vec<f32>, Error> {
-            let mut out = vec![0.0_f32; elems];
+            let mut out = Vec::with_capacity(elems);
             match form {
                 "bf16" => {
-                    for (dst, chunk) in out.iter_mut().zip(raw.chunks_exact(2)) {
-                        *dst = bf16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
+                    let spare = out.spare_capacity_mut();
+                    let mut i = 0usize;
+                    let mut chunks = raw.chunks_exact(16);
+                    for c in &mut chunks {
+                        for k in 0..8 {
+                            let bits = u16::from_le_bytes([c[k * 2], c[k * 2 + 1]]);
+                            spare[i + k].write(bf16_to_f32(bits));
+                        }
+                        i += 8;
                     }
+                    for c in chunks.remainder().chunks_exact(2) {
+                        spare[i].write(bf16_to_f32(u16::from_le_bytes([c[0], c[1]])));
+                        i += 1;
+                    }
+                    unsafe { out.set_len(elems) };
                 }
                 "f32" => {
-                    for (dst, chunk) in out.iter_mut().zip(raw.chunks_exact(4)) {
-                        *dst = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    let spare = out.spare_capacity_mut();
+                    for (dst, chunk) in spare.iter_mut().zip(raw.chunks_exact(4)) {
+                        dst.write(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
                     }
+                    unsafe { out.set_len(elems) };
                 }
                 _ => return Err(Error::Rows),
             }
             Ok(out)
         };
 
-        let decoded: Vec<Result<(Vec<f32>, Vec<f32>), Error>> = std::thread::scope(|s| {
-            let handles: Vec<_> = raw_pairs
+        let decoded: Vec<Result<(Vec<f32>, Vec<f32>), Error>> = if count < 128 {
+            raw_pairs
                 .iter()
-                .map(|(kr, vr, form, elems)| {
-                    let form = *form;
-                    let elems = *elems;
-                    s.spawn(move || Ok((decode(kr, form, elems)?, decode(vr, form, elems)?)))
-                })
-                .collect();
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
-        });
+                .map(|(kr, vr, form, elems)| Ok((decode(kr, *form, *elems)?, decode(vr, *form, *elems)?)))
+                .collect()
+        } else {
+            std::thread::scope(|s| {
+                let handles: Vec<_> = raw_pairs
+                    .iter()
+                    .map(|(kr, vr, form, elems)| {
+                        let form = *form;
+                        let elems = *elems;
+                        s.spawn(move || Ok((decode(kr, form, elems)?, decode(vr, form, elems)?)))
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            })
+        };
 
         let mut layer_k = Vec::with_capacity(n_layers);
         let mut layer_v = Vec::with_capacity(n_layers);
@@ -266,40 +287,66 @@ impl Engine {
         let encode = |data: &[f32], form: &'static str| -> Result<Vec<u8>, Error> {
             match form {
                 "bf16" => {
-                    let mut buf = vec![0u8; data.len() * 2];
-                    for (&v, dst) in data.iter().zip(buf.chunks_exact_mut(2)) {
+                    let byte_len = data.len() * 2;
+                    let mut buf = Vec::with_capacity(byte_len);
+                    let spare = buf.spare_capacity_mut();
+                    for (idx, &v) in data.iter().enumerate() {
                         let b = f32_to_bf16(v).to_le_bytes();
-                        dst[0] = b[0];
-                        dst[1] = b[1];
+                        spare[idx * 2].write(b[0]);
+                        spare[idx * 2 + 1].write(b[1]);
                     }
+                    unsafe { buf.set_len(byte_len) };
                     Ok(buf)
                 }
                 "f32" => {
-                    let mut buf = vec![0u8; data.len() * 4];
-                    for (&v, dst) in data.iter().zip(buf.chunks_exact_mut(4)) {
-                        dst.copy_from_slice(&v.to_le_bytes());
+                    let byte_len = data.len() * 4;
+                    let mut buf = Vec::with_capacity(byte_len);
+                    let spare = buf.spare_capacity_mut();
+                    for (idx, &v) in data.iter().enumerate() {
+                        let b = v.to_le_bytes();
+                        for k in 0..4 {
+                            spare[idx * 4 + k].write(b[k]);
+                        }
                     }
+                    unsafe { buf.set_len(byte_len) };
                     Ok(buf)
                 }
                 _ => Err(Error::Rows),
             }
         };
 
-        let encoded: Vec<Result<(Vec<u8>, Vec<u8>), Error>> = std::thread::scope(|s| {
-            let handles: Vec<_> = (0..n_layers)
+        let n_rows = n_slots - start_slot;
+        let encoded: Vec<Result<(Vec<u8>, Vec<u8>), Error>> = if n_rows < 128 {
+            (0..n_layers)
                 .map(|l| {
                     let width = metas[l].0.width as usize;
                     let k_form = metas[l].0.form;
                     let v_form = metas[l].1.form;
                     let off = start_slot * width;
                     let end = n_slots * width;
-                    let ks = &layer_k[l][off..end];
-                    let vs = &layer_v[l][off..end];
-                    s.spawn(move || Ok((encode(ks, k_form)?, encode(vs, v_form)?)))
+                    Ok((
+                        encode(&layer_k[l][off..end], k_form)?,
+                        encode(&layer_v[l][off..end], v_form)?,
+                    ))
                 })
-                .collect();
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
-        });
+                .collect()
+        } else {
+            std::thread::scope(|s| {
+                let handles: Vec<_> = (0..n_layers)
+                    .map(|l| {
+                        let width = metas[l].0.width as usize;
+                        let k_form = metas[l].0.form;
+                        let v_form = metas[l].1.form;
+                        let off = start_slot * width;
+                        let end = n_slots * width;
+                        let ks = &layer_k[l][off..end];
+                        let vs = &layer_v[l][off..end];
+                        s.spawn(move || Ok((encode(ks, k_form)?, encode(vs, v_form)?)))
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            })
+        };
 
         for (l, res) in encoded.into_iter().enumerate() {
             let (k_bytes, v_bytes) = res?;
