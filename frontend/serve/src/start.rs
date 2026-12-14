@@ -24,7 +24,7 @@ use tessera_tasks::loopguard::Spec as LoopGuard;
 /// The flags for `Options::flag` and `Options::switch`.
 pub fn flags() -> String {
     let head = "[--host <addr>] [--port <n>] [--port-file <path>] [--max-model-len <tokens>] [--slots <n>] \
-[--max-batch-rows <n>] [--layers <n>] [--kv-dtype <f32|bf16|fp8|int4|nvfp4>] [--narmer <field-orbital|field-only|streaming>] [--head-dtype <form>] [--dtype <spot>=<dtype>]... [--shape <kernel>:<knob>=<n>[,rows=<first>..<last>][,chip=<arch>]]... [--overlay <spec>]... [--lora <spec>]... [--kv-cache-tokens <tokens>] [--kv-store <spec>]... [--kv-keep <system|sessions|all>] [--kv-system-after <n>] [--loop-guard <spec>]... [--served-model-name <name>] [--default-reasoning-effort <effort>] [--default-thinking-budget <tokens>] [--sampling-defaults <model|greedy>]";
+[--max-batch-rows <n>] [--layers <n>] [--kv-dtype <f32|bf16|fp8|int4|nvfp4>] [--narmer <field-orbital|field-only|streaming>] [--narmer-frame <tokens>] [--head-dtype <form>] [--dtype <spot>=<dtype>]... [--shape <kernel>:<knob>=<n>[,rows=<first>..<last>][,chip=<arch>]]... [--overlay <spec>]... [--lora <spec>]... [--kv-cache-tokens <tokens>] [--kv-store <spec>]... [--kv-keep <system|sessions|all>] [--kv-system-after <n>] [--loop-guard <spec>]... [--served-model-name <name>] [--default-reasoning-effort <effort>] [--default-thinking-budget <tokens>] [--sampling-defaults <model|greedy>]";
     let tail = "[--max-connections <n>] [--api-key <key>] [--cors-origin <origin>] [--reject-unknown-fields] [--require-favored] [--explain-lowering] [--require-fast-path] [--allow-weight-streaming] [--stage-weights] [--reads <cached|direct|mmap>] [--read-threads <n>] [--no-host-embed] [--trust-chat-template] [--attic] [--kernel-cache <dir|off>] \
 [--priority <n>] [--swap-quantum <x>] [--also <model and its flags>]...";
     format!("{head} {} {tail}", task::usage())
@@ -46,6 +46,8 @@ pub struct Options {
     pub kv_dtype: Option<String>,
     /// Optional narmer fixed-memory KV mode: `field-orbital`, `field-only`, or `streaming`.
     pub narmer: Option<String>,
+    /// Physical fixed-frame KV capacity per slot when `--narmer` is enabled (default 4096).
+    pub narmer_frame: Option<usize>,
     /// Optional lm_head weight form override (for example int4_g32, mxfp8, q8_0).
     pub head_dtype: Option<String>,
     /// Dtype overrides by spot, after the recipe's.
@@ -138,6 +140,7 @@ impl Default for Options {
             max_batch_rows: None,
             kv_dtype: None,
             narmer: None,
+            narmer_frame: None,
             head_dtype: None,
             dtypes: Vec::new(),
             shapes: Default::default(),
@@ -211,6 +214,11 @@ impl Options {
             .map(String::as_str)
     }
 
+    /// Physical fixed-frame KV capacity per slot when `--narmer` is active.
+    pub fn narmer_frame_ctx(&self) -> usize {
+        self.narmer_frame.unwrap_or(4096).clamp(1024, 32768)
+    }
+
     /// Takes a flag with no value. `false` if unknown.
     pub fn switch(&mut self, flag: &str) -> bool {
         match flag {
@@ -263,12 +271,18 @@ impl Options {
                     return None;
                 }
                 self.narmer = Some(value);
-                if self.kv_dtype.is_none() {
+                if !matches!(self.kv_dtype.as_deref(), Some("bf16" | "f32")) {
                     self.kv_dtype = Some("bf16".into());
                 }
-                if self.slots < 2 {
-                    self.slots = 2;
+                self.slots = 2;
+                self.kv_cache_tokens = None;
+            }
+            "--narmer-frame" => {
+                let n: usize = value.parse().ok()?;
+                if !(1024..=32768).contains(&n) {
+                    return None;
                 }
+                self.narmer_frame = Some(n);
             }
             "--head-dtype" => {
                 if value == "native" {

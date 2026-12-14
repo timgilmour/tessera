@@ -570,7 +570,17 @@ pub(super) fn seated(
     waker: Waker,
     tune: Option<Arc<dyn Tune>>,
 ) -> Feed<Job> {
-    let generate = Arc::new(generate);
+    seated_arc(load, Arc::new(generate), score, waker, tune)
+}
+
+/// As `seated`, accepting a shared `Arc<Generate>`.
+fn seated_arc(
+    load: &Load,
+    generate: Arc<Generate>,
+    score: bool,
+    waker: Waker,
+    tune: Option<Arc<dyn Tune>>,
+) -> Feed<Job> {
     let (queue, jobs) = mpsc::channel::<Job>();
     let (sent, feed) = match waker {
         Waker::Seat(s) => {
@@ -639,8 +649,13 @@ impl Source<'_> {
         let o = self.o;
         let at = (recipe, &self.settings);
         let count = self.graph.weights.len() as u32;
+        let physical_ctx = if o.narmer.is_some() {
+            o.narmer_frame_ctx()
+        } else {
+            o.max_model_len
+        };
         let mut engine = phase(progress, "compile", |_| {
-            o.ranks.open(links, self.graph.clone(), o.max_model_len, at)
+            o.ranks.open(links, self.graph.clone(), physical_ctx, at)
         })?;
         engine.building(progress.root());
         let sizing = engine.device().contains("sizing");
@@ -658,7 +673,11 @@ impl Source<'_> {
                 .map_err(|e| e.to_string())?;
         }
         // Any rank's KV failure fails every rank's sync.
-        let kv_on = engine.with_host_kv(saved, |e| kv_ready(o, &self.settings, e, progress))?;
+        let kv_on = if o.narmer.is_some() {
+            false
+        } else {
+            engine.with_host_kv(saved, |e| kv_ready(o, &self.settings, e, progress))?
+        };
         if lazy && o.ranks.follows() {
             self.weights
                 .load_engine(&mut engine, progress, count)
@@ -813,7 +832,12 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let guided = load.on("--guided");
     let links = o.ranks.join(&settings, &o.knobs(), &o.progress)?;
     let rules = user_rules(&settings)?;
-    let (slots, context) = (o.slots as u64, o.max_model_len as u64);
+    let physical_ctx = if o.narmer.is_some() {
+        o.narmer_frame_ctx()
+    } else {
+        o.max_model_len
+    };
+    let (slots, context) = (o.slots as u64, physical_ctx as u64);
     // Ranks keep one entry, as they did before scoring.
     let steps = match (guided, o.ranks.alone()) {
         (true, _) => Steps::Masked,
@@ -834,14 +858,28 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         }
     })?;
     if let Some(mode) = o.narmer.as_deref() {
+        let parsed = super::narmer::parse_mode(mode)?;
         let topo = tessera_narmer::discover_global_layers(&loaded.graph);
+        let head_dim = topo.global_layers.first().map_or(128, |l| l.head_dim);
+        let (rotary_dim, rope_theta, rope_layout) =
+            super::narmer::detect_rope_params(&o.model, head_dim);
+        let _ = super::narmer::build_config(
+            &topo,
+            parsed,
+            physical_ctx,
+            rotary_dim,
+            rope_theta,
+            rope_layout,
+        )?;
         note!(
             o.progress,
-            "narmer ({mode}): {} global causal layers, {} sliding, {} recurrent ops, {} shared global (linear bf16 frame, {} slots)",
+            "narmer ({mode}): {} global causal layers, {} sliding, {} recurrent ops, {} shared global (physical frame {}, advertised {}, {} slots)",
             topo.global_layers.len(),
             topo.sliding_layers,
             topo.recurrent_ops,
             topo.shared_global_layers,
+            physical_ctx,
+            o.max_model_len,
             o.slots
         );
     }
@@ -901,7 +939,11 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     });
     let tune = tuner.clone().map(|t| t as Arc<dyn Tune>);
     let marks = load.count("--prefix-marks", 0).saturating_mul(1 << 20);
-    let mut jobs = seated(load, generate, scores, Waker::Seat(seat.asker()), tune);
+    let generate = Arc::new(generate);
+    let mut jobs = seated_arc(load, generate.clone(), scores, Waker::Seat(seat.asker()), tune);
+    if o.narmer.is_some() {
+        return super::narmer::serve(o, &mut engine, &generate.tokenizer, &mut jobs, &seat);
+    }
     let mut parked = Parked::default();
     let (mut pending, ranked) = (lazy, !o.ranks.alone());
     loop {

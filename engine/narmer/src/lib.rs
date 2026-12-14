@@ -39,6 +39,8 @@ pub struct GraphTopology {
     pub global_layers: Vec<GlobalLayerBinding>,
     /// Number of sliding-window (`Mask::Back`) layers left untouched.
     pub sliding_layers: usize,
+    /// Unique `(kept_idx, window_len)` pairs for sliding-window K/V buffers (shifted on compaction).
+    pub sliding_kept: Vec<(u32, usize)>,
     /// Number of recurrent (`Op::Delta` / `Op::Ssm` / `Op::Conv`) ops left untouched.
     pub recurrent_ops: usize,
     /// Number of global layers sharing KV with an earlier global layer (e.g. Gemma 4 shared KV).
@@ -49,6 +51,8 @@ pub struct GraphTopology {
 pub fn discover_global_layers(graph: &Graph) -> GraphTopology {
     let mut global_layers = Vec::new();
     let mut seen_k_kept = BTreeSet::new();
+    let mut seen_sliding_kept = BTreeSet::new();
+    let mut sliding_kept = Vec::new();
     let mut sliding_layers = 0usize;
     let mut recurrent_ops = 0usize;
     let mut shared_global_layers = 0usize;
@@ -59,7 +63,21 @@ pub fn discover_global_layers(graph: &Graph) -> GraphTopology {
                 recurrent_ops += 1;
             }
             Op::Attend(att) => match att.mask {
-                Mask::Back(_) | Mask::Within(_) => {
+                Mask::Back(back) => {
+                    sliding_layers += 1;
+                    let win = (back as usize).saturating_add(1);
+                    for arg_idx in [1usize, 2usize] {
+                        if let Some(k_idx) = node
+                            .args
+                            .get(arg_idx)
+                            .and_then(|&id| find_kept_index(graph, id.0 as usize, 6))
+                            && seen_sliding_kept.insert(k_idx)
+                        {
+                            sliding_kept.push((k_idx, win));
+                        }
+                    }
+                }
+                Mask::Within(_) => {
                     sliding_layers += 1;
                 }
                 Mask::Causal | Mask::Packed { causal: true } => {
@@ -104,6 +122,7 @@ pub fn discover_global_layers(graph: &Graph) -> GraphTopology {
     GraphTopology {
         global_layers,
         sliding_layers,
+        sliding_kept,
         recurrent_ops,
         shared_global_layers,
     }

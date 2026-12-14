@@ -232,5 +232,9 @@ fn narmer_flag_configures_bf16_and_two_slots() {
     assert!(opts.flag("--narmer", "field-orbital".into()).is_some());
     assert_eq!(opts.narmer.as_deref(), Some("field-orbital"));
     assert_eq!(opts.kv_dtype.as_deref(), Some("bf16"));
-    assert!(opts.slots >= 2);
+    assert_eq!(opts.slots, 2);
+    assert_eq!(opts.narmer_frame_ctx(), 4096);
+    assert!(opts.flag("--narmer-frame", "512".into()).is_none());
+    assert!(opts.flag("--narmer-frame", "2048".into()).is_some());
+    assert_eq!(opts.narmer_frame_ctx(), 2048);
 }

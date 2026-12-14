@@ -4,7 +4,8 @@
 //! and `Held::upload_at`, resets recurrent slot states for ephemeral Slot 1 rehydration,
 //! and computes per-token negative log-likelihood surprisals for orbital write gating.
 
-use crate::{Engine, Error, Hooks, Row};
+use crate::sample::Sampler;
+use crate::{Engine, Error, Hooks, Row, TokenLogprob, VisualPrompt};
 use tessera_graph::Graph;
 use tessera_lower::Slot;
 
@@ -149,8 +150,8 @@ impl Engine {
         Ok(())
     }
 
-    /// Zeros all recurrent kept buffers (`context == 1`: DeltaNet, Conv, SSM) for `slot_id`
-    /// so an ephemeral scratch slot (e.g. Slot 1 for orbital rehydration) starts clean at pos 0.
+    /// Zeros all recurrent and short-conv kept buffers (`context <= 16`: DeltaNet, Conv, SSM)
+    /// for `slot_id` so an ephemeral scratch slot starts clean at pos 0.
     pub fn reset_slot_recurrent(&mut self, slot_id: u32) -> Result<(), Error> {
         self.runner.check_ready()?;
         let slices: Vec<(Slot, usize, usize)> = {
@@ -158,10 +159,11 @@ impl Engine {
             plan.kept
                 .iter()
                 .zip(&plan.kept_info)
-                .filter(|(_, info)| info.context == 1 && slot_id < info.slots)
+                .filter(|(_, info)| info.context <= 16 && slot_id < info.slots)
                 .filter_map(|(&(_, s), info)| {
-                    let off = s.form.offset(slot_id as usize * info.width as usize);
-                    let len = s.form.bytes(info.width as usize);
+                    let stride = (info.context as usize).max(1) * (info.width as usize);
+                    let off = s.form.offset(slot_id as usize * stride);
+                    let len = s.form.bytes(stride);
                     (len > 0).then_some((s, off, len))
                 })
                 .collect()
@@ -174,6 +176,75 @@ impl Engine {
         Ok(())
     }
 
+    /// Shifts trailing sliding-window K/V ring rows on `slot_id` when Narmer compaction
+    /// rewinds the slot's logical cursor from `old_pos` to `new_pos`.
+    pub fn shift_sliding_rings(
+        &mut self,
+        sliding_kept: &[(u32, usize)],
+        slot_id: u32,
+        old_pos: usize,
+        new_pos: usize,
+    ) -> Result<(), Error> {
+        if sliding_kept.is_empty() || old_pos == new_pos || old_pos == 0 || new_pos == 0 {
+            return Ok(());
+        }
+        self.runner.check_ready()?;
+        for &(kept_idx, window_len) in sliding_kept {
+            let Some(meta) = self.kept_row_meta(kept_idx) else {
+                continue;
+            };
+            let ring = meta.context as usize;
+            let width = meta.width as usize;
+            if slot_id >= meta.slots || ring == 0 || width == 0 {
+                continue;
+            }
+            let keep = window_len.min(ring).min(old_pos).min(new_pos);
+            if keep == 0 {
+                continue;
+            }
+            let old_first = (old_pos - keep) % ring;
+            let new_first = (new_pos - keep) % ring;
+            if old_first == new_first {
+                continue;
+            }
+            let slot_base = (slot_id as usize) * ring;
+            let row_bytes = meta.slot.form.bytes(width);
+            let mut tmp = vec![0u8; keep * row_bytes];
+
+            // Download contiguous wrapped slice(s) from [old_first .. old_first + keep) mod ring.
+            let r1 = keep.min(ring - old_first);
+            let off1 = meta.slot.form.offset((slot_base + old_first) * width);
+            self.runner
+                .held()
+                .download(meta.slot, off1, &mut tmp[..r1 * row_bytes])?;
+            if r1 < keep {
+                let off2 = meta.slot.form.offset(slot_base * width);
+                self.runner
+                    .held()
+                    .download(meta.slot, off2, &mut tmp[r1 * row_bytes..])?;
+            }
+
+            // Upload into [new_first .. new_first + keep) mod ring.
+            let w1 = keep.min(ring - new_first);
+            let woff1 = meta.slot.form.offset((slot_base + new_first) * width);
+            self.runner
+                .held_mut()
+                .upload_at(meta.slot, woff1, &tmp[..w1 * row_bytes])?;
+            if w1 < keep {
+                let woff2 = meta.slot.form.offset(slot_base * width);
+                self.runner
+                    .held_mut()
+                    .upload_at(meta.slot, woff2, &tmp[w1 * row_bytes..])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Sets or clears visual embeddings attached to `slot_id`.
+    pub fn set_slot_visual_narmer(&mut self, slot_id: u32, visual: Option<VisualPrompt>) {
+        self.set_slot_visual(slot_id, visual);
+    }
+
     /// Runs a headless prefill launch appending KV/recurrent state for `rows`.
     pub fn prefill_rows_only(&mut self, rows: &[Row]) -> Result<(), Error> {
         self.fill_local(rows)
@@ -184,6 +255,25 @@ impl Engine {
         let last = [rows.len().checked_sub(1).ok_or(Error::Rows)? as u32];
         let ids = self.launch_local(rows, &last, crate::Head::Full(None), false, false)?.0;
         ids.into_iter().next().ok_or(Error::Rows)
+    }
+
+    /// Runs `rows` and draws the next token using `sampler` (zero-logit fast path when greedy).
+    pub fn step_last_sample(
+        &mut self,
+        rows: &[Row],
+        sampler: &mut Sampler,
+        stop: &[u32],
+        min_left: usize,
+        top_n: Option<usize>,
+    ) -> Result<(u32, Option<TokenLogprob>), Error> {
+        if sampler.greedy() && top_n.is_none() && min_left == 0 && !sampler.bound() {
+            let id = self.step_last_greedy(rows)?;
+            return Ok((id, None));
+        }
+        let last = [rows.len().checked_sub(1).ok_or(Error::Rows)? as u32];
+        let (mut logits, _, _) = self.logits_local(rows, &last, false, false)?;
+        let (id, lp) = sampler.draw_lp_held(&mut logits, None, &[], (stop, min_left), top_n);
+        Ok((id, lp))
     }
 
     /// Runs `rows`, returning `(next_greedy_token, per_token_nlls)` where `per_token_nlls[i]`

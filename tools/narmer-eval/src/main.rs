@@ -20,6 +20,7 @@ use tessera_tokenize::hf::Hf;
 
 struct Args {
     model: PathBuf,
+    manifest: Option<String>,
     mode: OperatingMode,
     full_kv: bool,
     frame_ctx: usize,
@@ -42,6 +43,7 @@ impl Args {
     fn parse() -> Self {
         let mut a = Self {
             model: PathBuf::from("/mnt/fast/models/tessera/qwen3.8-27b-exlr8-bit235"),
+            manifest: None,
             mode: OperatingMode::FieldAndOrbital,
             full_kv: false,
             frame_ctx: 1536,
@@ -65,6 +67,10 @@ impl Args {
             match raw[i].as_str() {
                 "--model" if i + 1 < raw.len() => {
                     a.model = PathBuf::from(&raw[i + 1]);
+                    i += 2;
+                }
+                "--manifest" if i + 1 < raw.len() => {
+                    a.manifest = Some(raw[i + 1].clone());
                     i += 2;
                 }
                 "--mode" if i + 1 < raw.len() => {
@@ -149,6 +155,17 @@ fn read_rope_from_config(model_dir: &Path, default_rotary: usize, default_theta:
         return (default_rotary, default_theta);
     };
     let tc = val.get("text_config").unwrap_or(&val);
+    let model_type = tc
+        .get("model_type")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let has_rope = tc.get("rope_theta").is_some()
+        || tc.get("rope_parameters").is_some()
+        || tc.get("partial_rotary_factor").is_some();
+    if model_type.contains("inkling2") || (!has_rope && tc.get("d_rel").is_some()) {
+        return (0, default_theta);
+    }
     let head_dim = tc
         .get("head_dim")
         .and_then(|v| v.as_u64())
@@ -165,7 +182,7 @@ fn read_rope_from_config(model_dir: &Path, default_rotary: usize, default_theta:
         .and_then(|v| v.as_f64())
         .map(|v| v as f32)
         .unwrap_or(default_theta);
-    (if rotary > 0 { rotary } else { default_rotary }, theta)
+    (rotary, theta)
 }
 
 /// Drives Slot 0 (fixed frame) + Slot 1 (ephemeral KV rehydration) on a live Tessera `Engine`.
@@ -351,6 +368,13 @@ impl<'a> LiveDriver<'a> {
                 .map_err(|e| format!("write v_kept {vk}: {e}"))?;
         }
 
+        let old_pos = self.slot0_pos;
+        let sliding = self.gf.topology().sliding_kept.clone();
+        if !sliding.is_empty() {
+            self.engine
+                .shift_sliding_rings(&sliding, 0, old_pos, new_len)
+                .map_err(|e| format!("shift sliding rings: {e}"))?;
+        }
         self.slot0_pos = new_len;
         self.compactions += 1;
         self.compact_secs += t0.elapsed().as_secs_f64();
@@ -724,7 +748,7 @@ fn main() -> Result<(), String> {
         &[],
         Steps::Plain,
         &Overrides::default(),
-        None,
+        args.manifest.as_deref(),
     )
     .map_err(|e| format!("bundle load: {e}"))?;
 

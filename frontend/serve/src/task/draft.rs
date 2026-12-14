@@ -511,6 +511,12 @@ pub(super) fn draft_path<'a>(
 /// Loads a target and DFlash drafter, then answers requests.
 fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let o = load.options;
+    if o.narmer.is_some() {
+        return Err(
+            "--narmer cannot currently be combined with --draft (omit --draft to serve with narmer fixed-memory KV)"
+                .into(),
+        );
+    }
     let draft_dir = draft_path(load.given("--draft"), &o.model);
     let tree_budget = if o.slots == 1 {
         o.knobs().get("spec", "tree_budget").unwrap_or(0).min(64)
