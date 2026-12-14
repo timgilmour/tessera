@@ -63,14 +63,21 @@ pub(crate) fn detect_rope_from_json(
         .unwrap_or_default()
         .to_ascii_lowercase();
 
+    let full_rp = tc
+        .get("rope_parameters")
+        .and_then(|r| r.get("full_attention"));
     let has_rope_theta = tc.get("rope_theta").is_some()
         || tc
             .get("rope_parameters")
             .and_then(|r| r.get("rope_theta"))
-            .is_some();
+            .is_some()
+        || full_rp.and_then(|r| r.get("rope_theta")).is_some();
     let has_partial = tc.get("partial_rotary_factor").is_some()
         || tc
             .get("rope_parameters")
+            .and_then(|r| r.get("partial_rotary_factor"))
+            .is_some()
+        || full_rp
             .and_then(|r| r.get("partial_rotary_factor"))
             .is_some();
     let has_d_rel = tc.get("d_rel").is_some();
@@ -82,6 +89,7 @@ pub(crate) fn detect_rope_from_json(
 
     let factor = tc
         .get("partial_rotary_factor")
+        .or_else(|| full_rp.and_then(|r| r.get("partial_rotary_factor")))
         .or_else(|| {
             tc.get("rope_parameters")
                 .and_then(|r| r.get("partial_rotary_factor"))
@@ -93,6 +101,7 @@ pub(crate) fn detect_rope_from_json(
 
     let theta = tc
         .get("rope_theta")
+        .or_else(|| full_rp.and_then(|r| r.get("rope_theta")))
         .or_else(|| {
             tc.get("rope_parameters")
                 .and_then(|r| r.get("rope_theta"))
@@ -102,12 +111,19 @@ pub(crate) fn detect_rope_from_json(
         .filter(|&v| v.is_finite() && v > 0.0)
         .unwrap_or(1_000_000.0);
 
+    let proportional = full_rp
+        .and_then(|r| r.get("rope_type"))
+        .or_else(|| tc.get("rope_parameters").and_then(|r| r.get("rope_type")))
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("proportional"));
     let interleaved = tc
         .get("rope_interleave")
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
         || (model_type.contains("gpt_neox") && false);
-    let layout = if interleaved {
+    let layout = if proportional {
+        RopeLayout::ProportionalHalf
+    } else if interleaved {
         RopeLayout::Interleaved
     } else {
         RopeLayout::RotateHalf
@@ -207,6 +223,11 @@ fn clean_turn_text(raw: &str) -> String {
         "<start_of_turn>user\n",
         "<start_of_turn>model\n",
         "<end_of_turn>",
+        "<|turn>system\n",
+        "<|turn>user\n",
+        "<|turn>model\n",
+        "<turn|>",
+        "<bos>",
     ] {
         s = s.replace(marker, " ");
     }
@@ -304,6 +325,7 @@ struct NarmerServer<'a> {
     bindings: Vec<GlobalLayerBinding>,
     kv_pairs: Vec<(u32, u32)>,
     sliding_kept: Vec<(u32, usize)>,
+    sliding_k_rope: Vec<(u32, f32, usize, bool)>,
     gf: TesseraNarmer,
     spill_path: PathBuf,
     frame_ctx: usize,
@@ -353,6 +375,7 @@ impl<'a> NarmerServer<'a> {
             })
             .collect::<Result<Vec<_>, String>>()?;
         let sliding_kept = gf.topology().sliding_kept.clone();
+        let sliding_k_rope = gf.topology().sliding_k_rope.clone();
         let n_layers = kv_pairs.len();
         Ok(Self {
             engine,
@@ -361,6 +384,7 @@ impl<'a> NarmerServer<'a> {
             bindings,
             kv_pairs,
             sliding_kept,
+            sliding_k_rope,
             gf,
             spill_path,
             frame_ctx,
@@ -436,7 +460,7 @@ impl<'a> NarmerServer<'a> {
 
     fn compact_slot0(&mut self) -> Result<(), String> {
         let old_pos = self.slot0_pos;
-        self.gf.session_mut().flush_bridges();
+        self.gf.flush_bridges_auto();
 
         let (new_len, layer_k, layer_v) = self.gf.session().materialize_layers_dense_interleaved();
         let anchor_len = self.gf.session().field().head(0, 0).anchor_len();
@@ -454,7 +478,7 @@ impl<'a> NarmerServer<'a> {
 
         if !self.sliding_kept.is_empty() {
             self.engine
-                .shift_sliding_rings(&self.sliding_kept, 0, old_pos, new_len)
+                .shift_sliding_rings(&self.sliding_kept, &self.sliding_k_rope, 0, old_pos, new_len)
                 .map_err(|e| format!("shift sliding rings: {e}"))?;
         }
 
@@ -587,8 +611,7 @@ impl<'a> NarmerServer<'a> {
                 .collect();
             let pos_vec: Vec<f32> = (0..take).map(|i| (start_pos + i) as f32).collect();
             self.gf
-                .session_mut()
-                .push_token_batch_planar(&k_refs, &v_refs, &pos_vec, slice);
+                .push_token_batch_planar_auto(&k_refs, &v_refs, &pos_vec, slice);
 
             if commit_chunks && self.cfg.mode == OperatingMode::FieldAndOrbital {
                 let text = clean_turn_text(&self.tok.decode(slice));
@@ -742,8 +765,7 @@ impl<'a> NarmerServer<'a> {
             .map(|i| (batch_start + i) as f32)
             .collect();
         self.gf
-            .session_mut()
-            .push_token_batch_planar(&k_refs, &v_refs, &pos_vec, tokens);
+            .push_token_batch_planar_auto(&k_refs, &v_refs, &pos_vec, tokens);
         Ok(())
     }
 
@@ -1082,6 +1104,7 @@ mod tests {
             }],
             sliding_layers: 0,
             sliding_kept: Vec::new(),
+            sliding_k_rope: Vec::new(),
             recurrent_ops: 30,
             shared_global_layers: 0,
         };

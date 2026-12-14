@@ -703,9 +703,12 @@ impl Engine {
 
     /// Shifts trailing sliding-window K/V ring rows on `slot_id` when Narmer compaction
     /// rewinds the slot's logical cursor from `old_pos` to `new_pos`.
+    /// Shifts sliding-window ring buffers so the last `keep` rows end at `new_pos`,
+    /// rotating K-ring keys by `new_pos - old_pos` when `sliding_k_rope` supplies RoPE metadata.
     pub fn shift_sliding_rings(
         &mut self,
         sliding_kept: &[(u32, usize)],
+        sliding_k_rope: &[(u32, f32, usize, bool)],
         slot_id: u32,
         old_pos: usize,
         new_pos: usize,
@@ -714,6 +717,7 @@ impl Engine {
             return Ok(());
         }
         self.runner.check_ready()?;
+        let delta_pos = (new_pos as isize - old_pos as isize) as f32;
         for &(kept_idx, window_len) in sliding_kept {
             let Some(meta) = self.kept_row_meta(kept_idx) else {
                 continue;
@@ -727,9 +731,13 @@ impl Engine {
             if keep == 0 {
                 continue;
             }
+            let rope_info = sliding_k_rope
+                .iter()
+                .find(|&&(idx, _, _, _)| idx == kept_idx)
+                .copied();
             let old_first = (old_pos - keep) % ring;
             let new_first = (new_pos - keep) % ring;
-            if old_first == new_first {
+            if old_first == new_first && rope_info.is_none() {
                 continue;
             }
             let slot_base = (slot_id as usize) * ring;
@@ -747,6 +755,83 @@ impl Engine {
                 self.runner
                     .held()
                     .download(meta.slot, off2, &mut tmp[r1 * row_bytes..])?;
+            }
+
+            // Re-phase RoPE on sliding-window K keys by `delta = new_pos - old_pos`.
+            if let Some((_, theta, head_dim, adjacent)) = rope_info
+                && theta > 0.0
+                && head_dim >= 2
+                && width.is_multiple_of(head_dim)
+            {
+                let half = head_dim / 2;
+                let mut sin_a = Vec::with_capacity(half);
+                let mut cos_a = Vec::with_capacity(half);
+                let theta64 = f64::from(theta);
+                let denom = head_dim as f64;
+                for k in 0..half {
+                    let inv_f = (1.0 / theta64.powf((2 * k) as f64 / denom)) as f32;
+                    let (s, c) = (delta_pos * inv_f).sin_cos();
+                    sin_a.push(s);
+                    cos_a.push(c);
+                }
+                let n_heads = width / head_dim;
+                if meta.form == "bf16" {
+                    for row in 0..keep {
+                        let rbase = row * row_bytes;
+                        for h in 0..n_heads {
+                            let hbase = rbase + h * head_dim * 2;
+                            for k in 0..half {
+                                let (i0, i1) = if adjacent {
+                                    (hbase + 2 * k * 2, hbase + (2 * k + 1) * 2)
+                                } else {
+                                    (hbase + k * 2, hbase + (k + half) * 2)
+                                };
+                                let lo = bf16_to_f32(u16::from_le_bytes([tmp[i0], tmp[i0 + 1]]));
+                                let hi = bf16_to_f32(u16::from_le_bytes([tmp[i1], tmp[i1 + 1]]));
+                                let s = sin_a[k];
+                                let c = cos_a[k];
+                                let r0 = f32_to_bf16(lo * c - hi * s).to_le_bytes();
+                                let r1 = f32_to_bf16(hi * c + lo * s).to_le_bytes();
+                                tmp[i0] = r0[0];
+                                tmp[i0 + 1] = r0[1];
+                                tmp[i1] = r1[0];
+                                tmp[i1 + 1] = r1[1];
+                            }
+                        }
+                    }
+                } else if meta.form == "f32" {
+                    for row in 0..keep {
+                        let rbase = row * row_bytes;
+                        for h in 0..n_heads {
+                            let hbase = rbase + h * head_dim * 4;
+                            for k in 0..half {
+                                let (i0, i1) = if adjacent {
+                                    (hbase + 2 * k * 4, hbase + (2 * k + 1) * 4)
+                                } else {
+                                    (hbase + k * 4, hbase + (k + half) * 4)
+                                };
+                                let lo = f32::from_le_bytes([
+                                    tmp[i0],
+                                    tmp[i0 + 1],
+                                    tmp[i0 + 2],
+                                    tmp[i0 + 3],
+                                ]);
+                                let hi = f32::from_le_bytes([
+                                    tmp[i1],
+                                    tmp[i1 + 1],
+                                    tmp[i1 + 2],
+                                    tmp[i1 + 3],
+                                ]);
+                                let s = sin_a[k];
+                                let c = cos_a[k];
+                                let r0 = (lo * c - hi * s).to_le_bytes();
+                                let r1 = (hi * c + lo * s).to_le_bytes();
+                                tmp[i0..i0 + 4].copy_from_slice(&r0);
+                                tmp[i1..i1 + 4].copy_from_slice(&r1);
+                            }
+                        }
+                    }
+                }
             }
 
             // Upload into [new_first .. new_first + keep) mod ring.

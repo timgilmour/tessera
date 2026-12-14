@@ -152,13 +152,17 @@ impl Args {
     }
 }
 
-/// Reads `(rotary_dim, rope_theta)` from `<model>/config.json` when available.
-fn read_rope_from_config(model_dir: &Path, default_rotary: usize, default_theta: f32) -> (usize, f32) {
+/// Reads `(rotary_dim, rope_theta, rope_layout, is_gemma4)` from `<model>/config.json` when available.
+fn read_rope_from_config(
+    model_dir: &Path,
+    default_rotary: usize,
+    default_theta: f32,
+) -> (usize, f32, RopeLayout, bool) {
     let Ok(raw) = std::fs::read_to_string(model_dir.join("config.json")) else {
-        return (default_rotary, default_theta);
+        return (default_rotary, default_theta, RopeLayout::RotateHalf, false);
     };
     let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return (default_rotary, default_theta);
+        return (default_rotary, default_theta, RopeLayout::RotateHalf, false);
     };
     let tc = val.get("text_config").unwrap_or(&val);
     let model_type = tc
@@ -166,29 +170,46 @@ fn read_rope_from_config(model_dir: &Path, default_rotary: usize, default_theta:
         .and_then(|v| v.as_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
+    let is_gemma4 = model_type.contains("gemma4");
     let has_rope = tc.get("rope_theta").is_some()
         || tc.get("rope_parameters").is_some()
         || tc.get("partial_rotary_factor").is_some();
     if model_type.contains("inkling2") || (!has_rope && tc.get("d_rel").is_some()) {
-        return (0, default_theta);
+        return (0, default_theta, RopeLayout::RotateHalf, is_gemma4);
     }
+    let full_rp = tc
+        .get("rope_parameters")
+        .and_then(|r| r.get("full_attention"));
     let head_dim = tc
-        .get("head_dim")
+        .get("global_head_dim")
+        .or_else(|| tc.get("head_dim"))
         .and_then(|v| v.as_u64())
         .unwrap_or(256) as f64;
     let factor = tc
         .get("partial_rotary_factor")
+        .or_else(|| full_rp.and_then(|r| r.get("partial_rotary_factor")))
         .or_else(|| tc.get("rope_parameters").and_then(|r| r.get("partial_rotary_factor")))
         .and_then(|v| v.as_f64())
         .unwrap_or(1.0);
     let rotary = ((head_dim * factor).round() as usize) & !1usize;
     let theta = tc
         .get("rope_theta")
+        .or_else(|| full_rp.and_then(|r| r.get("rope_theta")))
         .or_else(|| tc.get("rope_parameters").and_then(|r| r.get("rope_theta")))
         .and_then(|v| v.as_f64())
         .map(|v| v as f32)
         .unwrap_or(default_theta);
-    (rotary, theta)
+    let proportional = full_rp
+        .and_then(|r| r.get("rope_type"))
+        .or_else(|| tc.get("rope_parameters").and_then(|r| r.get("rope_type")))
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("proportional"));
+    let layout = if proportional {
+        RopeLayout::ProportionalHalf
+    } else {
+        RopeLayout::RotateHalf
+    };
+    (rotary, theta, layout, is_gemma4)
 }
 
 /// Drives Slot 0 (fixed frame) + Slot 1 (ephemeral KV rehydration) on a live Tessera `Engine`.
@@ -225,11 +246,14 @@ struct LiveDriver<'a> {
     io_scratch: NarmerIoScratch,
     /// True whenever gist wells may have changed since the last Slot-0 GPU upload.
     gist_dirty: bool,
+    /// True when the model uses Gemma 4 `<|turn>...<turn|>` chat formatting.
+    is_gemma4: bool,
     /// Cached Slot-1 rehydrated KV rows for consecutive turns recalling identical statements.
     last_recalled: Option<(Vec<u32>, Vec<Vec<f32>>, Vec<Vec<f32>>)>,
 }
 
 impl<'a> LiveDriver<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         engine: &'a mut Engine,
         tok: &'a Hf,
@@ -238,6 +262,7 @@ impl<'a> LiveDriver<'a> {
         frame_ctx: usize,
         chunk_size: usize,
         system_prompt: &str,
+        is_gemma4: bool,
     ) -> Result<Self, String> {
         let bindings = gf.topology().global_layers.clone();
         let kv_pairs: Vec<(u32, u32)> = bindings
@@ -253,7 +278,7 @@ impl<'a> LiveDriver<'a> {
         let head_dim = gf.session().config().head_dim;
 
         let mut stop_ids = Vec::new();
-        for s in ["<|im_end|>", "<|endoftext|>", "<end_of_turn>", "<eos>"] {
+        for s in ["<|im_end|>", "<|endoftext|>", "<end_of_turn>", "<turn|>", "<eos>"] {
             if let Some(id) = tok.id(s)
                 && !stop_ids.contains(&id)
             {
@@ -261,7 +286,11 @@ impl<'a> LiveDriver<'a> {
             }
         }
 
-        let sys_wrapped = format!("<|im_start|>system\n{system_prompt}<|im_end|>\n");
+        let sys_wrapped = if is_gemma4 {
+            format!("<bos><|turn>system\n{system_prompt}<turn|>\n")
+        } else {
+            format!("<|im_start|>system\n{system_prompt}<|im_end|>\n")
+        };
         let system_ids = tok.encode_marked(&sys_wrapped).map_err(|e| e.to_string())?;
 
         let n_layers = kv_pairs.len();
@@ -290,6 +319,7 @@ impl<'a> LiveDriver<'a> {
             slot1_prefix_snap: None,
             io_scratch: NarmerIoScratch::new(n_layers),
             gist_dirty: true,
+            is_gemma4,
             last_recalled: None,
         })
     }
@@ -364,8 +394,7 @@ impl<'a> LiveDriver<'a> {
                 .iter()
                 .map(Vec::as_slice)
                 .collect();
-            gf.session_mut()
-                .push_token_batch_planar(&k_refs, &v_refs, &pos_vec, &tokens);
+            gf.push_token_batch_planar_auto(&k_refs, &v_refs, &pos_vec, &tokens);
             (gf, scratch)
         }));
         Ok(())
@@ -488,8 +517,7 @@ impl<'a> LiveDriver<'a> {
         self.gf
             .as_mut()
             .expect("gf present")
-            .session_mut()
-            .push_token_batch_planar(&k_refs, &v_refs, &pos_vec, &self.pending_tokens);
+            .push_token_batch_planar_auto(&k_refs, &v_refs, &pos_vec, &self.pending_tokens);
         self.gist_dirty = true;
         self.pending_tokens.clear();
         self.pending_start_pos = self.slot0_pos;
@@ -502,7 +530,7 @@ impl<'a> LiveDriver<'a> {
         let t0 = Instant::now();
         self.flush_pending_to_narmer()?;
         if flush_bridges {
-            self.gf_mut()?.session_mut().flush_bridges();
+            self.gf_mut()?.flush_bridges_auto();
             self.gist_dirty = true;
         }
 
@@ -531,9 +559,10 @@ impl<'a> LiveDriver<'a> {
 
         let old_pos = self.slot0_pos;
         let sliding = self.gf_ref()?.topology().sliding_kept.clone();
+        let sliding_rope = self.gf_ref()?.topology().sliding_k_rope.clone();
         if !sliding.is_empty() {
             self.engine
-                .shift_sliding_rings(&sliding, 0, old_pos, new_len)
+                .shift_sliding_rings(&sliding, &sliding_rope, 0, old_pos, new_len)
                 .map_err(|e| format!("shift sliding rings: {e}"))?;
         }
         self.slot0_pos = new_len;
@@ -632,10 +661,17 @@ impl<'a> LiveDriver<'a> {
         let prefix_ids = self.system_ids.clone();
         let mut recalled_text = String::new();
         for job in &prep.recalled_jobs {
-            recalled_text.push_str(&format!(
-                "<|im_start|>user\n[Day {}] {}<|im_end|>\n",
-                job.timestamp_day, job.statement
-            ));
+            if self.is_gemma4 {
+                recalled_text.push_str(&format!(
+                    "<|turn>user\n[Day {}] {}<turn|>\n",
+                    job.timestamp_day, job.statement
+                ));
+            } else {
+                recalled_text.push_str(&format!(
+                    "<|im_start|>user\n[Day {}] {}<|im_end|>\n",
+                    job.timestamp_day, job.statement
+                ));
+            }
         }
         let rec_ids = self.tok.encode_marked(&recalled_text).map_err(|e| e.to_string())?;
         let mut full_ids = Vec::with_capacity(prefix_ids.len() + rec_ids.len());
@@ -792,7 +828,17 @@ impl<'a> LiveDriver<'a> {
         };
 
         let turn_start_true = self.total_fed;
-        let wrapped = if generate_answer {
+        let wrapped = if self.is_gemma4 {
+            if generate_answer {
+                if thinking {
+                    format!("<|turn>user\n{user_text}<turn|>\n<|turn>model\n<|channel>thought\n")
+                } else {
+                    format!("<|turn>user\n{user_text}<turn|>\n<|turn>model\n")
+                }
+            } else {
+                format!("<|turn>user\n{user_text}<turn|>\n")
+            }
+        } else if generate_answer {
             if thinking {
                 format!("<|im_start|>user\n{user_text}<|im_end|>\n<|im_start|>assistant\n<think>\n")
             } else {
@@ -935,7 +981,8 @@ impl<'a> LiveDriver<'a> {
             );
         }
         // Close assistant turn cleanly in Slot 0 before next user turn.
-        if let Ok(close_ids) = self.tok.encode_marked("<|im_end|>\n")
+        let close_tag = if self.is_gemma4 { "<turn|>\n" } else { "<|im_end|>\n" };
+        if let Ok(close_ids) = self.tok.encode_marked(close_tag)
             && self.slot0_pos + close_ids.len() + 2 < self.frame_ctx
         {
             let _ = self.feed_tokens(&close_ids, false);
@@ -963,7 +1010,7 @@ fn build_filler_turns(target_tokens: usize) -> Vec<String> {
 
 fn main() -> Result<(), String> {
     let args = Args::parse();
-    let (rotary_dim, rope_theta) =
+    let (rotary_dim, rope_theta, rope_layout, is_gemma4) =
         read_rope_from_config(&args.model, args.rotary_dim, args.rope_theta);
 
     let mode_label = if args.full_kv {
@@ -1051,7 +1098,7 @@ fn main() -> Result<(), String> {
     let nm_cfg = NarmerConfig {
         mode: args.mode,
         rotary_dim,
-        rope_layout: RopeLayout::RotateHalf,
+        rope_layout,
         rope_theta,
         anchor_cap: 128,
         frame_span: args.frame_ctx.saturating_sub(129),
@@ -1068,13 +1115,14 @@ fn main() -> Result<(), String> {
         .map_err(|e| format!("narmer init: {e}"))?;
 
     eprintln!(
-        "discovered topology: {} global causal layers ({} kv_heads x {} dim), {} sliding layers, {} recurrent ops, {} shared global",
+        "discovered topology: {} global causal layers ({} kv_heads x {} dim), {} sliding layers, {} recurrent ops, {} shared global, gpu_compact={}",
         gf.topology().global_layers.len(),
         gf.session().config().num_kv_heads,
         gf.session().config().head_dim,
         gf.topology().sliding_layers,
         gf.topology().recurrent_ops,
         gf.topology().shared_global_layers,
+        if gf.gpu_compaction_active() { "cuda" } else { "cpu" },
     );
 
     let mut driver = LiveDriver::new(
@@ -1085,6 +1133,7 @@ fn main() -> Result<(), String> {
         args.frame_ctx,
         args.chunk_size,
         "You are a concise, accurate assistant. Answer directly using facts from the conversation.",
+        is_gemma4,
     )?;
     driver.seed_anchor()?;
 

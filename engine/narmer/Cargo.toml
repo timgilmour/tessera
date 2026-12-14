@@ -5,7 +5,11 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+default = []
+cuda = ["narmer-gpu/cuda"]
+
 [dependencies]
-narmer-core = { path = "../../../../../narmer/crates/narmer-core" }
-narmer-gpu = { path = "../../../../../narmer/crates/narmer-gpu" }
+narmer-core = { path = "../../../narmer/crates/narmer-core" }
+narmer-gpu = { path = "../../../narmer/crates/narmer-gpu" }
 tessera-graph.workspace = true

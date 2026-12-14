@@ -1357,11 +1357,11 @@ dependencies = [
 
 [[package]]
 name = "narmer-core"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "narmer-gpu"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "narmer-core",
 ]

@@ -12,11 +12,11 @@ path = "src/main.rs"
 
 [features]
 default = []
-cuda = ["tessera-run/cuda", "tessera-device-grid/cuda"]
+cuda = ["tessera-run/cuda", "tessera-device-grid/cuda", "tessera-narmer/cuda"]
 rocm = ["tessera-run/rocm", "tessera-device-grid/rocm"]
 
 [dependencies]
-narmer-core = { path = "../../../../../narmer/crates/narmer-core" }
+narmer-core = { path = "../../../narmer/crates/narmer-core" }
 serde_json = "1"
 tessera-bundle = { workspace = true }
 tessera-device-grid = { workspace = true }

@@ -12,7 +12,7 @@ use narmer_core::{
     NarmerConfig, NarmerSession, MaterializedFrame, OperatingMode, RehydrateJob,
     RehydratedToken, Rehydrator, RopeLayout, SessionInitError, SessionStats, TurnPrep,
 };
-use tessera_graph::{Graph, Mask, Op};
+use tessera_graph::{Graph, Mask, Op, Pairs, Stage};
 
 pub use narmer_core;
 pub use narmer_gpu;
@@ -33,7 +33,7 @@ pub struct GlobalLayerBinding {
 }
 
 /// Summary of global full-attention vs O(1) layers discovered from a `Graph`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct GraphTopology {
     /// Global causal attention layers managed by `narmer` (deduplicated by shared KV slot).
     pub global_layers: Vec<GlobalLayerBinding>,
@@ -41,6 +41,8 @@ pub struct GraphTopology {
     pub sliding_layers: usize,
     /// Unique `(kept_idx, window_len)` pairs for sliding-window K/V buffers (shifted on compaction).
     pub sliding_kept: Vec<(u32, usize)>,
+    /// RoPE metadata `(kept_idx, theta, head_dim, adjacent_pairs)` for sliding-window K buffers.
+    pub sliding_k_rope: Vec<(u32, f32, usize, bool)>,
     /// Number of recurrent (`Op::Delta` / `Op::Ssm` / `Op::Conv`) ops left untouched.
     pub recurrent_ops: usize,
     /// Number of global layers sharing KV with an earlier global layer (e.g. Gemma 4 shared KV).
@@ -53,6 +55,7 @@ pub fn discover_global_layers(graph: &Graph) -> GraphTopology {
     let mut seen_k_kept = BTreeSet::new();
     let mut seen_sliding_kept = BTreeSet::new();
     let mut sliding_kept = Vec::new();
+    let mut sliding_k_rope = Vec::new();
     let mut sliding_layers = 0usize;
     let mut recurrent_ops = 0usize;
     let mut shared_global_layers = 0usize;
@@ -74,6 +77,14 @@ pub fn discover_global_layers(graph: &Graph) -> GraphTopology {
                             && seen_sliding_kept.insert(k_idx)
                         {
                             sliding_kept.push((k_idx, win));
+                            if arg_idx == 1
+                                && let Some(arg_id) = node.args.get(1)
+                                && let Some((theta, adjacent)) =
+                                    find_rope_stage(graph, arg_id.0 as usize, 8)
+                            {
+                                let (_, hdim) = kv_shape_dims(graph, arg_id.0 as usize);
+                                sliding_k_rope.push((k_idx, theta, hdim.max(2), adjacent));
+                            }
                         }
                     }
                 }
@@ -123,9 +134,31 @@ pub fn discover_global_layers(graph: &Graph) -> GraphTopology {
         global_layers,
         sliding_layers,
         sliding_kept,
+        sliding_k_rope,
         recurrent_ops,
         shared_global_layers,
     }
+}
+
+/// Walks a short ancestor chain from a K tensor to locate any `Stage::Rope` op.
+fn find_rope_stage(graph: &Graph, node_idx: usize, depth: usize) -> Option<(f32, bool)> {
+    if depth == 0 || node_idx >= graph.nodes.len() {
+        return None;
+    }
+    let node = &graph.nodes[node_idx];
+    if let Op::Row(row) = &node.op {
+        for stage in &row.0 {
+            if let Stage::Rope { theta, pairs, .. } = stage {
+                return Some((*theta, matches!(pairs, Pairs::Adjacent)));
+            }
+        }
+    }
+    for &arg in &node.args {
+        if let Some(found) = find_rope_stage(graph, arg.0 as usize, depth - 1) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 /// Walks a short ancestor chain from a K/V argument to locate its `Op::Append(idx)` source.
@@ -236,9 +269,21 @@ where
 pub struct TesseraNarmer {
     topology: GraphTopology,
     session: NarmerSession,
+    #[cfg(feature = "cuda")]
+    gpu_compactor: Option<narmer_gpu::cuda::CudaFieldCompactor>,
 }
 
 impl TesseraNarmer {
+    #[cfg(feature = "cuda")]
+    fn init_gpu_compactor(cfg: &NarmerConfig) -> Option<narmer_gpu::cuda::CudaFieldCompactor> {
+        if cfg.mode == OperatingMode::StreamingBaseline {
+            return None;
+        }
+        let num_heads = cfg.num_global_layers * cfg.num_kv_heads;
+        let max_wells = (cfg.gist_cap + cfg.bridge_cap).clamp(cfg.gist_cap + 64, 1024);
+        narmer_gpu::cuda::CudaFieldCompactor::new(num_heads, max_wells, cfg.head_dim).ok()
+    }
+
     pub fn from_graph(
         graph: &Graph,
         rotary_dim: usize,
@@ -248,8 +293,65 @@ impl TesseraNarmer {
     ) -> Result<Self, SessionInitError> {
         let topology = discover_global_layers(graph);
         let cfg = config_for_topology(&topology, rotary_dim, rope_theta, mode);
+        #[cfg(feature = "cuda")]
+        let gpu_compactor = Self::init_gpu_compactor(&cfg);
         let session = NarmerSession::new(cfg, spill_path)?;
-        Ok(Self { topology, session })
+        Ok(Self {
+            topology,
+            session,
+            #[cfg(feature = "cuda")]
+            gpu_compactor,
+        })
+    }
+
+    /// Returns true when fused batched CUDA GPU compaction (`narmer-gpu`) is active.
+    pub fn gpu_compaction_active(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        {
+            self.gpu_compactor.is_some()
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            false
+        }
+    }
+
+    /// Pushes a planar KV batch and compacts via fused CUDA GPU kernels when available
+    /// (falling back seamlessly to CPU `narmer-core` compaction otherwise).
+    pub fn push_token_batch_planar_auto(
+        &mut self,
+        layer_ks: &[&[f32]],
+        layer_vs: &[&[f32]],
+        stored_positions: &[f32],
+        token_ids: &[u32],
+    ) {
+        #[cfg(feature = "cuda")]
+        if let Some(compactor) = self.gpu_compactor.as_mut() {
+            self.session.push_token_batch_planar_deferred(
+                layer_ks,
+                layer_vs,
+                stored_positions,
+                token_ids,
+            );
+            if compactor.compact_field(self.session.field_mut()).is_err() {
+                self.session.flush_bridges();
+            }
+            return;
+        }
+        self.session
+            .push_token_batch_planar(layer_ks, layer_vs, stored_positions, token_ids);
+    }
+
+    /// Flushes any pending bridge tokens via fused CUDA GPU kernels when available.
+    pub fn flush_bridges_auto(&mut self) {
+        #[cfg(feature = "cuda")]
+        if let Some(compactor) = self.gpu_compactor.as_mut() {
+            if compactor.compact_field(self.session.field_mut()).is_err() {
+                self.session.flush_bridges();
+            }
+            return;
+        }
+        self.session.flush_bridges();
     }
 
     pub fn topology(&self) -> &GraphTopology {
@@ -326,8 +428,15 @@ impl TesseraNarmer {
             cfg.head_dim = first.head_dim;
             cfg.rotary_dim = cfg.rotary_dim.min(first.head_dim) & !1usize;
         }
+        #[cfg(feature = "cuda")]
+        let gpu_compactor = Self::init_gpu_compactor(&cfg);
         let session = NarmerSession::new(cfg, spill_path)?;
-        Ok(Self { topology, session })
+        Ok(Self {
+            topology,
+            session,
+            #[cfg(feature = "cuda")]
+            gpu_compactor,
+        })
     }
 
     pub fn materialize_layer_head(&self, global_layer: usize, kv_head: usize) -> MaterializedFrame {
