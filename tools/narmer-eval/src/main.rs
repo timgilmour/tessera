@@ -332,10 +332,15 @@ impl<'a> LiveDriver<'a> {
     /// Offloads the accumulated pending KV rows into `narmer-core` on a background thread
     /// so the GPU can continue prefilling the next turns in Slot 0 headroom concurrently.
     fn maybe_kick_bg_absorb(&mut self) -> Result<(), String> {
-        if self.full_kv
-            || self.bg_absorb.is_some()
-            || self.pending_tokens.len() < 1024
-            || self.frame_ctx.saturating_sub(self.slot0_pos) < 1024
+        if self.full_kv {
+            return Ok(());
+        }
+        if self.bg_absorb.as_ref().is_some_and(|h| h.is_finished()) {
+            self.join_bg_absorb()?;
+        }
+        if self.bg_absorb.is_some()
+            || self.pending_tokens.len() < 800
+            || self.frame_ctx.saturating_sub(self.slot0_pos) < 450
         {
             return Ok(());
         }
